@@ -45,6 +45,21 @@ def test_expand_delhi_suffix():
     assert expand_delhi_area_query("Marriage Act") == "Marriage Act"
 
 
+def test_transport_table_caption_not_treated_as_place():
+    """Table10.4-style captions must not trigger the title-place LGD banner."""
+    assert extract_title_place_names(["Roads in Delhi (As on March)"]) == []
+    assert extract_title_place_names(["Roads in Delhi"]) == []
+    assert extract_title_place_names(["10.4 Roads in Delhi (As on March)"]) == []
+    assert extract_title_place_names(["Activities of Local Bodies in Delhi"]) == []
+    # Marriage district tails still count.
+    assert extract_title_place_names(
+        ["Act Wise Marriage Registration Report — North"]
+    ) == ["North"]
+    assert extract_title_place_names(
+        ["Act Wise Marriage Registration Report — West"]
+    ) == ["West"]
+
+
 def test_factory_measure_titles_not_treated_as_places():
     """Labour/factory table titles must not trigger the title-place LGD banner."""
     titles = [

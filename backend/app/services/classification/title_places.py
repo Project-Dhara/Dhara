@@ -17,6 +17,19 @@ _REPORTISH_RE = re.compile(
     r"\b(?:report|statement|annex(?:ure)?|registration|act\s+wise)\b",
     re.I,
 )
+# Topic / table captions (e.g. transport Table10.4) — not marriage district titles.
+_CAPTION_TOPIC_RE = re.compile(
+    r"\b(?:"
+    r"roads?\s+in|activities\s+of|number\s+of|no\.?\s+of|"
+    r"working\s+factories|estimated\s+workers|table\s+\d"
+    r")\b",
+    re.I,
+)
+_AS_ON_PAREN_RE = re.compile(r"\(\s*as\s+on\b", re.I)
+_TABLE_REF_PREFIX_RE = re.compile(
+    r"^(?:\d+\.\d+|\d+\s*[\.\-]\s*chap|table\s+\d)",
+    re.I,
+)
 
 # Short district / sector labels used on CRS marriage stacks (Delhi).
 _DELHI_AREA_SHORT_FORMS = frozenset(
@@ -59,6 +72,20 @@ def is_delhi_area_short_form(label: str) -> bool:
     return key in _DELHI_AREA_SHORT_FORMS
 
 
+def _is_caption_like_title(title: str) -> bool:
+    """True for statistical table captions, not Delhi district place names."""
+    raw = _norm_space(title)
+    if not raw:
+        return False
+    if _TABLE_REF_PREFIX_RE.match(raw):
+        return True
+    if _AS_ON_PAREN_RE.search(raw):
+        return True
+    if _CAPTION_TOPIC_RE.search(raw):
+        return True
+    return False
+
+
 def expand_delhi_area_query(value: str) -> str:
     """Append ``Delhi`` to short area labels; leave names that already contain Delhi."""
     raw = _norm_space(value)
@@ -93,6 +120,8 @@ def _candidate_from_title(title: str) -> Optional[str]:
         return None
 
     # Whole title is a short district label.
+    if _is_caption_like_title(raw):
+        return None
     if is_delhi_area_short_form(raw) or (
         re.search(r"\bdelhi\b", raw, re.I) and len(raw) <= 40 and not _REPORTISH_RE.search(raw)
     ):
