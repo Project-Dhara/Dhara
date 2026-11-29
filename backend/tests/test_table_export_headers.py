@@ -106,6 +106,27 @@ def test_single_level_headers_unchanged():
     assert list(ws.merged_cells.ranges) == []
 
 
+def test_placeholder_headers_export_as_blank():
+    table = {
+        "title": "Placeholders",
+        "columns": [
+            {"name": "State", "header_path": ["State"]},
+            {"name": "col_A", "header_path": ["col_A"]},
+            {"name": "Col_1", "header_path": ["Col_1"]},
+            {"name": "col_J", "header_path": ["col_J"]},
+        ],
+        "rows": [["01", "a", "b", "c"]],
+    }
+    wb = _load(table)
+    ws = wb.active
+    assert ws.cell(1, 1).value == "State"
+    assert ws.cell(1, 2).value in (None, "")
+    assert ws.cell(1, 3).value in (None, "")
+    assert ws.cell(1, 4).value in (None, "")
+    assert ws.cell(2, 2).value == "a"
+    assert ws.cell(2, 4).value == "c"
+
+
 def test_nco_lgd_code_headers_are_highlighted():
     table = {
         "title": "Enriched",

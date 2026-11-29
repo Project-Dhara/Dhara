@@ -164,8 +164,12 @@ export function TableDetail({
   }, [editorOnly, table.table_id, table.columns, table.rows, table.cell_merges, table.cell_merges_explicit])
 
   const openFullPageEditor = () => {
-    const url = `/console/review/edit?jobId=${encodeURIComponent(jobId)}&tableId=${encodeURIComponent(table.table_id)}`
-    // Keep opener so the tab can close itself after Save & close.
+    const path = `/console/review/edit?jobId=${encodeURIComponent(jobId)}&tableId=${encodeURIComponent(table.table_id)}`
+    // Absolute same-origin URL so Electron's windowOpenHandler sees a local http(s) URL
+    // (not about:blank). Keep opener so Save & close can window.close() back to Preview.
+    const url = typeof window !== 'undefined'
+      ? new URL(path, window.location.origin).href
+      : path
     window.open(url, '_blank')
   }
 

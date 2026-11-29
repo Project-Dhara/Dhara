@@ -1,10 +1,24 @@
 ; NSIS hooks for DharaSetup (per-user install).
 ; Keeps user data (%LOCALAPPDATA%\Dhara: database, backups, settings) on uninstall unless the user opts out.
+; Optional Gemma terms marker (convenience only — main process is source of truth).
+
+!include /NONFATAL "${PROJECT_DIR}\scripts\gemma-terms-hash.nsh"
 
 !macro customInit
   ; Stop any running Dhara / bundled Postgres / Python from a previous install so files are not locked.
   IfFileExists "$INSTDIR\resources\helpers\stop-dhara-processes.ps1" 0 +2
     nsExec::Exec 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\resources\helpers\stop-dhara-processes.ps1" -Root "$INSTDIR"'
+!macroend
+
+!macro customInstall
+  ; Assisted install/upgrade: write HKCU marker with current hash (silent skips).
+  ; Missing/wrong marker is OK — in-app dialog handles acceptance.
+  IfSilent skip_gemma_marker
+!ifdef GEMMA_TERMS_HASH
+  DetailPrint "Recording Gemma terms marker (convenience)"
+  WriteRegStr HKCU "Software\Dhara" "GemmaTermsHash" "${GEMMA_TERMS_HASH}"
+!endif
+  skip_gemma_marker:
 !macroend
 
 !macro customUnInit
@@ -13,6 +27,10 @@
 !macroend
 
 !macro customUnInstall
+  ; Remove convenience Gemma marker (acceptance file in userData is separate).
+  DeleteRegValue HKCU "Software\Dhara" "GemmaTermsHash"
+  DeleteRegKey /ifempty HKCU "Software\Dhara"
+
   ; Silent uninstalls (including upgrades) always keep data.
   IfSilent keep_data
 

@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   One command to produce ..\installers\DharaSetup-<version>-x64.exe (repo root).
 
@@ -23,7 +23,8 @@ param(
   [switch]$SkipOllama,
   [switch]$KeepOllamaGpu,
   [switch]$BuildPgVector,
-  [string]$PgVectorSource = ''
+  [string]$PgVectorSource = '',
+  [switch]$SkipLicenseBuild
 )
 
 $ErrorActionPreference = 'Stop'
@@ -82,7 +83,7 @@ if ($missing) { throw "Runtime payload incomplete. Missing:`n  $($missing -join 
 $hasVector = (Test-Path (Join-Path $Runtime 'pgsql\lib\vector.dll')) -and (Test-Path (Join-Path $Runtime 'pgsql\share\extension\vector.control'))
 if (-not $hasVector) {
   if ($AllowNoPgVector) {
-    Write-Warning 'Packaging WITHOUT pgvector — semantic features will be unavailable in this build.'
+    Write-Warning 'Packaging WITHOUT pgvector - semantic features will be unavailable in this build.'
   } else {
     throw 'pgvector is missing from the bundled PostgreSQL. Run with -BuildPgVector or -PgVectorSource <zip>, or pass -AllowNoPgVector to ship without it.'
   }
@@ -93,7 +94,18 @@ $forbidden = Get-ChildItem -Path $Runtime -Recurse -Force -File -ErrorAction Sil
   Where-Object { $_.Name -in @('runtime.json', '.env', '.llm_credentials_fernet_key') -and $_.FullName -notlike '*\site-packages\*' }
 if ($forbidden) { throw "Forbidden files in payload: $($forbidden.FullName -join ', ')" }
 
-# 5. build ---------------------------------------------------------------------------------
+# 5. combined NSIS license + Gemma hash define ----------------------------------------------
+if (-not $SkipLicenseBuild) {
+  $licArgs = @()
+  if ($SkipEmbeddings) { $licArgs += '-SkipEmbeddings' }
+  Invoke-Step 'build-installer-license.ps1' $licArgs
+}
+$licenseFile = Join-Path $DesktopRoot 'build\installer-license.txt'
+if (-not (Test-Path $licenseFile)) {
+  throw "Missing $licenseFile - run build-installer-license.ps1 first (or omit -SkipLicenseBuild)."
+}
+
+# 6. build ---------------------------------------------------------------------------------
 Push-Location $DesktopRoot
 try {
   $npm = (Get-Command npm.cmd -ErrorAction Stop).Source

@@ -200,12 +200,13 @@ async function fetchVersion(): Promise<{
 
 /**
  * Status for the Settings “use a local model” opt-in.
- * When `ensure` is true (default for IPC), start bundled Ollama if nothing is listening.
+ * When `ensure` is true, start bundled Ollama if nothing is listening.
+ * Default is probe-only (ensure=false) so Settings mount stays responsive.
  */
 export async function ollamaStatus(
   opts: { ensure?: boolean; job?: JobObject | null } = {},
 ): Promise<OllamaStatus> {
-  const ensure = opts.ensure !== false
+  const ensure = opts.ensure === true
   const bundled = bundledOllamaPresent()
   const base: OllamaStatus = {
     reachable: false,
@@ -440,6 +441,22 @@ export async function pullStart(
     return getPullStatus()
   }
 
+  // Gemma 3 weights via Ollama require the same Terms acceptance as EmbeddingGemma.
+  try {
+    const { isGemmaTermsAcceptedForCurrentHash } = await import('./gemma-terms')
+    if (!isGemmaTermsAcceptedForCurrentHash()) {
+      setPullState({
+        phase: 'error',
+        percent: null,
+        status: 'error',
+        error: 'Accept the Gemma Terms of Use in Settings → Licenses before downloading the local model.',
+      })
+      return getPullStatus()
+    }
+  } catch {
+    /* if terms module unavailable, allow pull (dev without license files) */
+  }
+
   const st = await ollamaStatus({ ensure: true, job: opts.job })
   if (!st.reachable) {
     setPullState({
@@ -482,9 +499,11 @@ export async function pullStart(
   }
 
   pullPromise = runPull(sender)
-  // Return current status immediately; UI follows progress events.
-  // Await is kept so invoke resolves when done (callers may await).
-  return pullPromise
+  // Do not await the full download — UI follows ollama:pull-progress events.
+  void pullPromise.finally(() => {
+    pullPromise = null
+  })
+  return getPullStatus()
 }
 
 export async function testLocalModel(
@@ -511,7 +530,9 @@ export async function testLocalModel(
         model: LOCAL_MODEL_ID,
         messages: [{ role: 'user', content: 'ping' }],
         stream: false,
-        keep_alive: '1m',
+        // Match Ollama's default unload window so Test connection does not
+        // schedule a 1-minute unload that reloads the model mid-autofill.
+        keep_alive: '5m',
       }),
       signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
     })

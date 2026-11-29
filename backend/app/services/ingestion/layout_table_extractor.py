@@ -977,12 +977,17 @@ def segment_sheet(grid: Grid, cfg: Config) -> list[Block]:
     # 2) split side-by-side tables FIRST (only if every part is a valid table).
     #    Doing this before embedded vertical splits keeps bilingual wrap rows
     #    from fragmenting each half of a dual-panel sheet (e.g. chap10 10.2(c)).
+    #    Skip the split for year-continuation panels (chap10 10.4 Roads / Agency)
+    #    so Agency stays on the same table as the Roads caption.
     side: list[list] = []
     for a, b, c0, c1, an in items:
         parts = _col_parts(grid, mask, a, b, c0, c1)
         if len(parts) >= 2:
             ans = [analyze(grid, a, b, p0, p1, cfg) for p0, p1 in parts]
             if all(x.data_start is not None for x in ans):
+                if _is_year_continuation_side_panels(grid, a, b, parts, ans, cfg):
+                    side.append([a, b, c0, c1, an, []])
+                    continue
                 lead = _lead_titles(grid, a, b, c0, c1)
                 for (p0, p1), x in zip(parts, ans):
                     side.append([a, b, p0, p1, x, lead if not x.title_rows else []])
@@ -1053,6 +1058,145 @@ def _col_parts(grid: Grid, mask, a: int, b: int, c0: int, c1: int) -> list[tuple
         return [(c0, c1)]
     flags = [any(mask[r][c] for r in body) for c in range(c0, c1 + 1)]
     return [(c0 + s, c0 + e) for s, e in _runs(flags)]
+
+
+_YEAR_HEADER_RE = re.compile(r"^(?:19|20)\d{2}$")
+_AGENCY_STUB_RE = re.compile(r"(?i)\bagenc(?:y|ies)\b|\blocal\s*bod")
+
+
+def _cell_plain(grid: Grid, r: int, c: int) -> Any:
+    v = grid.val[r][c]
+    if v is None and (r, c) in grid.merge_at:
+        mr0, mc0, _, _ = grid.merge_at[(r, c)]
+        v = grid.val[mr0][mc0]
+    return v
+
+
+def _part_calendar_years(grid: Grid, an: Analysis, p0: int, p1: int) -> list[int]:
+    """Distinct calendar-year headers (2018, 2019, …) in a column band."""
+    rows = list(an.header_rows or [])
+    for r, inf in (an.infos or {}).items():
+        if getattr(inf, "is_year", False) and r not in rows:
+            rows.append(r)
+    years: list[int] = []
+    seen: set[int] = set()
+    for r in rows:
+        for c in range(p0, p1 + 1):
+            v = _cell_plain(grid, r, c)
+            n = parse_number(v)
+            year: Optional[int] = None
+            if n is not None and _is_integral(n) and 1900 <= float(n) <= 2100:
+                year = int(n)
+            else:
+                text = (clean_text(v) or "").strip()
+                if _YEAR_HEADER_RE.match(text):
+                    year = int(text)
+            if year is None or year in seen:
+                continue
+            seen.add(year)
+            years.append(year)
+    return years
+
+
+def _col_text_vs_num(
+    grid: Grid,
+    *,
+    r0: int,
+    r1: int,
+    c: int,
+    cfg: Config,
+) -> tuple[int, int]:
+    text_n = num_n = 0
+    for r in range(r0, r1 + 1):
+        v = _cell_plain(grid, r, c)
+        if v is None or _is_ph(v, cfg):
+            continue
+        if is_num(v):
+            num_n += 1
+        else:
+            text_n += 1
+    return text_n, num_n
+
+
+def _part_has_label_stub(
+    grid: Grid,
+    an: Analysis,
+    a: int,
+    b: int,
+    p0: int,
+    p1: int,
+    cfg: Config,
+) -> bool:
+    """True when the band has a leading/near-leading mostly-text stub column."""
+    data_start = an.data_start
+    if data_start is None:
+        return False
+    for c in range(p0, min(p0 + 3, p1 + 1)):
+        text_n, num_n = _col_text_vs_num(grid, r0=data_start, r1=b, c=c, cfg=cfg)
+        if text_n >= 3 and text_n > num_n * 2:
+            return True
+    return False
+
+
+def _part_trailing_is_label_stub(
+    grid: Grid,
+    an: Analysis,
+    a: int,
+    b: int,
+    p0: int,
+    p1: int,
+    cfg: Config,
+) -> bool:
+    """True when the rightmost column is an Agency-like / text stub, not measures."""
+    leaf = ""
+    for r in reversed(list(an.header_rows or [])):
+        text = clean_text(_cell_plain(grid, r, p1)) or ""
+        if text:
+            leaf = text
+            break
+    if leaf and _AGENCY_STUB_RE.search(leaf):
+        return True
+    data_start = an.data_start
+    if data_start is None:
+        return False
+    text_n, num_n = _col_text_vs_num(grid, r0=data_start, r1=b, c=p1, cfg=cfg)
+    return text_n >= 3 and text_n > num_n * 2
+
+
+def _is_year_continuation_side_panels(
+    grid: Grid,
+    a: int,
+    b: int,
+    parts: list[tuple[int, int]],
+    ans: list[Analysis],
+    cfg: Config,
+) -> bool:
+    """True for bilingual year-continuation layouts (chap10 Table10.4), not 10.2(c).
+
+    Left/right share the same stub rows; measure columns are calendar years that
+    continue across a gutter; the right trailing column is the English Agency stub.
+    """
+    if len(parts) < 2 or len(parts) != len(ans):
+        return False
+    if any(x.data_start is None for x in ans):
+        return False
+
+    year_sets = [_part_calendar_years(grid, an, p0, p1) for (p0, p1), an in zip(parts, ans)]
+    if any(len(ys) < 2 for ys in year_sets):
+        return False
+
+    left_years, right_years = year_sets[0], year_sets[-1]
+    # Continuation to the right: later years belong on the right panel.
+    if max(left_years) > min(right_years):
+        return False
+
+    lp0, lp1 = parts[0]
+    rp0, rp1 = parts[-1]
+    if not _part_has_label_stub(grid, ans[0], a, b, lp0, lp1, cfg):
+        return False
+    if not _part_trailing_is_label_stub(grid, ans[-1], a, b, rp0, rp1, cfg):
+        return False
+    return True
 
 
 def _lead_titles(grid: Grid, a: int, b: int, c0: int, c1: int) -> list[str]:

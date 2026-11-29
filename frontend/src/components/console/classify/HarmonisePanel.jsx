@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect } from 'react'
-import { isLgdColumn, isOccupationColumn, rowMapped } from '../../../lib/classifyColumns'
+import { columnOffersLgdSuggest, isOccupationColumn, rowMapped } from '../../../lib/classifyColumns'
 
 const primaryBtn =
   'inline-flex h-9 items-center justify-center rounded-md bg-teal px-4 text-[13px] font-semibold text-white transition-colors hover:enabled:bg-teal-dark disabled:cursor-default disabled:bg-[#ece4d6] disabled:text-[#a49c8e]'
@@ -9,6 +9,14 @@ const ghostBtn =
   'inline-flex h-9 items-center justify-center rounded-md border border-line bg-white px-3.5 text-[13px] font-semibold text-ink-soft transition-colors hover:border-teal/35 hover:text-teal disabled:cursor-default disabled:opacity-50'
 const fieldClass =
   'box-border h-9 w-full min-w-0 border-0 bg-transparent px-3 font-sans text-[13px] text-ink placeholder:text-[#c2b8a6] focus:bg-white focus:outline focus:outline-2 focus:-outline-offset-2 focus:outline-teal'
+
+function clubSkippedByClassify(club, skippedSet) {
+  if (!skippedSet || skippedSet.size === 0 || !club) return false
+  if (skippedSet.has(club.sourceName) || skippedSet.has(club.name)) return true
+  const members = club.members || []
+  if (!members.length) return false
+  return members.every((m) => skippedSet.has(m.name) || skippedSet.has(m.sourceName))
+}
 
 /**
  * One list row per clubbed column family. Verify once applies codes to every
@@ -28,11 +36,14 @@ export default function HarmonisePanel({
   harmDirty,
   ncoMatchesByCol,
   lgdMatchesByCol = {},
+  skippedNames,
   onVerifyAndSave,
   onSaveChanges,
   onFieldChange,
 }) {
+  const skippedColSet = skippedNames instanceof Set ? skippedNames : new Set(skippedNames || [])
   const columnMapped = (name) => {
+    if (skippedColSet.has(name)) return true
     const rows = columnCodes[name] || []
     return rows.length > 0 && rows.every(rowMapped)
   }
@@ -57,12 +68,16 @@ export default function HarmonisePanel({
   const rowsFor = (club) => harmRows[club.id] || columnCodes[club.sourceName] || []
   const clubMeta = (club) => {
     const rows = rowsFor(club)
-    const skipped = ruleState[club.id] === 'skip'
+    const classifySkipped = clubSkippedByClassify(club, skippedColSet)
+    const skipped = ruleState[club.id] === 'skip' || classifySkipped
     const verified = Boolean(aliasVerified[club.id])
     const mappedCount = rows.filter(rowMapped).length
     const fullyMapped = rows.length > 0 && mappedCount === rows.length
     const occ = isOccupationColumn(club.sourceName) || isOccupationColumn(club.name)
-    const geo = !occ && (isLgdColumn(club.sourceName) || isLgdColumn(club.name))
+    const geo = !occ && !classifySkipped && (
+      columnOffersLgdSuggest(club.sourceName, rows)
+      || columnOffersLgdSuggest(club.name, rows)
+    )
     const ncoOpen = occ && columnNeedsNcoReview(club.sourceName) && !verified
     const lgdOpen = geo && columnNeedsLgdReview(club.sourceName) && !verified
     const pendingVerify = !verified && !skipped
@@ -278,7 +293,7 @@ export default function HarmonisePanel({
                       {activeMeta.rows.map((row, i) => {
                         const m = activeMeta.occ
                           ? (ncoMatchesByCol[active.sourceName] || {})[row.value]
-                          : (activeMeta.lgdOpen || isLgdColumn(active.sourceName)
+                          : (activeMeta.lgdOpen || columnOffersLgdSuggest(active.sourceName, activeMeta.rows)
                             ? (lgdMatchesByCol[active.sourceName] || {})[row.value]
                             : null)
                         const rowReview = Boolean(

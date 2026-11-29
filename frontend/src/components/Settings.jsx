@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { CheckCircle2, Clock } from 'lucide-react'
 import Button from './ui/Button'
 import { METADATA_COLUMNS } from './console/MetadataSheetGrid'
@@ -18,12 +18,93 @@ import {
 import { SDG_CONCEPT_TEMPLATE } from '../lib/sdgConcepts'
 import { withAuthHeaders } from '../lib/auth'
 import FileUpload from './FileUpload'
+import GemmaTermsDialog from './GemmaTermsDialog'
 
 const PROVIDERS = [
   { value: 'openai', label: 'OpenAI' },
   { value: 'self-hosted', label: 'Self-hosted' },
 ]
 const ROLES = ['Administrator', 'Data Steward', 'Data User']
+
+function LicensesCard() {
+  const [status, setStatus] = useState(null)
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const [note, setNote] = useState('')
+
+  const refresh = useCallback(async () => {
+    try {
+      const s = await window.dharaDesktop?.gemma?.termsStatus?.()
+      setStatus(s || null)
+    } catch {
+      setStatus(null)
+    }
+  }, [])
+
+  useEffect(() => {
+    void refresh()
+  }, [refresh])
+
+  if (!window.dharaDesktop?.gemma) return null
+
+  const accepted = Boolean(status?.accepted)
+  const declined = Boolean(status?.declined)
+
+  return (
+    <div className="flex flex-col gap-[18px] rounded-2xl border border-line/90 bg-surface p-6">
+      <div className="flex flex-col gap-1">
+        <div className="text-[16px] font-semibold tracking-tight text-ink">Licenses</div>
+        <div className="text-sm text-ink-soft">
+          Dhara is Apache-2.0. EmbeddingGemma and optional local Gemma chat require Google&apos;s Gemma
+          Terms of Use and Prohibited Use Policy.
+        </div>
+      </div>
+      {declined && !accepted ? (
+        <div className="rounded-lg border border-[#f3c98b] bg-[#fffaf1] px-3 py-2 text-[13px] text-[#8a5a12]">
+          You declined Gemma terms. NCO matching stays keyword-only until you accept.
+        </div>
+      ) : null}
+      <div className="text-[13px] text-ink-soft">
+        Status:{' '}
+        <span className="font-semibold text-ink">
+          {accepted ? 'Accepted' : declined ? 'Declined' : 'Not accepted'}
+        </span>
+      </div>
+      <div className="flex flex-wrap gap-3">
+        <Button
+          variant="secondary"
+          onClick={() => {
+            setDialogOpen(true)
+            setNote('')
+          }}
+        >
+          {accepted ? 'View Gemma terms' : 'Review & accept Gemma terms'}
+        </Button>
+        <Button
+          variant="secondary"
+          onClick={() => void window.dharaDesktop?.gemma?.openExternalTerms?.('terms')}
+        >
+          Open terms online
+        </Button>
+      </div>
+      {note ? <div className="text-[13px] text-ink-soft">{note}</div> : null}
+      <GemmaTermsDialog
+        open={dialogOpen}
+        status={status}
+        allowDecline={!accepted}
+        onAccepted={() => {
+          setDialogOpen(false)
+          setNote('Gemma terms accepted. Semantic NCO will load on the next match.')
+          void refresh()
+        }}
+        onDeclined={() => {
+          setDialogOpen(false)
+          setNote('Gemma terms declined.')
+          void refresh()
+        }}
+      />
+    </div>
+  )
+}
 
 function DesktopSupportCard({ fieldLabelClass: _fieldLabelClass }) {
   const [diagNote, setDiagNote] = useState('')
@@ -73,30 +154,115 @@ const LOCAL_MODEL_FALLBACK = {
  * Desktop-only guided flow for optional Gemma 3 1B via bundled (or system) Ollama.
  * Never auto-saves LLM credentials — only fills the form on explicit click.
  */
+const OLLAMA_IPC_TIMEOUT_MS = 20000
+
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms)
+    }),
+  ])
+}
+
 function LocalModelCard({ applyLocalModel }) {
   const [status, setStatus] = useState(null)
   const [checking, setChecking] = useState(true)
+  const [starting, setStarting] = useState(false)
   const [pull, setPull] = useState(null)
   const [confirmPull, setConfirmPull] = useState(false)
   const [testNote, setTestNote] = useState('')
   const [testing, setTesting] = useState(false)
   const [fillNote, setFillNote] = useState('')
+  const [termsStatus, setTermsStatus] = useState(null)
+  const [termsDialogOpen, setTermsDialogOpen] = useState(false)
+  const pendingPullAfterAccept = useRef(false)
 
   const defaults = status?.defaults || LOCAL_MODEL_FALLBACK
   const modelId = defaults.modelId || LOCAL_MODEL_FALLBACK.modelId
   const bundled = Boolean(status?.bundled)
 
+  /** Probe only — does not spawn Ollama (keeps Settings responsive). */
   const refreshStatus = useCallback(async () => {
     setChecking(true)
     try {
-      const s = await window.dharaDesktop?.ollama?.status?.()
+      const s = await withTimeout(
+        Promise.resolve(window.dharaDesktop?.ollama?.status?.()),
+        OLLAMA_IPC_TIMEOUT_MS,
+        'Ollama status',
+      )
       setStatus(s || null)
-    } catch {
-      setStatus(null)
+    } catch (err) {
+      setStatus((prev) => prev || {
+        reachable: false,
+        bundled: true,
+        error: err instanceof Error ? err.message : 'Could not check Ollama status.',
+        defaults: LOCAL_MODEL_FALLBACK,
+      })
     } finally {
       setChecking(false)
     }
   }, [])
+
+  /** Explicit start — may spawn bundled ollama serve. */
+  const startOllama = useCallback(async () => {
+    setStarting(true)
+    setChecking(true)
+    try {
+      const ensureFn = window.dharaDesktop?.ollama?.ensure
+      const s = await withTimeout(
+        Promise.resolve(
+          typeof ensureFn === 'function'
+            ? ensureFn()
+            : window.dharaDesktop?.ollama?.status?.(),
+        ),
+        OLLAMA_IPC_TIMEOUT_MS,
+        'Starting Ollama',
+      )
+      setStatus(s || null)
+    } catch (err) {
+      setStatus((prev) => ({
+        ...(prev || {}),
+        reachable: false,
+        bundled: prev?.bundled ?? true,
+        defaults: prev?.defaults || LOCAL_MODEL_FALLBACK,
+        error: err instanceof Error ? err.message : 'Could not start Ollama.',
+      }))
+    } finally {
+      setStarting(false)
+      setChecking(false)
+    }
+  }, [])
+
+  const startPull = useCallback(async () => {
+    setTestNote('')
+    setFillNote('')
+    try {
+      // Ensure Ollama is up before pull (user intent).
+      if (typeof window.dharaDesktop?.ollama?.ensure === 'function') {
+        try {
+          const s = await withTimeout(
+            Promise.resolve(window.dharaDesktop.ollama.ensure()),
+            OLLAMA_IPC_TIMEOUT_MS,
+            'Starting Ollama',
+          )
+          if (s) setStatus(s)
+        } catch {
+          /* pullStart will surface errors */
+        }
+      }
+      const ps = await window.dharaDesktop?.ollama?.pullStart?.()
+      if (ps) setPull(ps)
+      if (ps?.phase === 'success') void refreshStatus()
+    } catch (err) {
+      setPull({
+        phase: 'error',
+        percent: null,
+        status: 'error',
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }, [refreshStatus])
 
   useEffect(() => {
     void refreshStatus()
@@ -136,9 +302,14 @@ function LocalModelCard({ applyLocalModel }) {
     setTestNote('')
     setFillNote('')
     try {
-      const ps = await window.dharaDesktop?.ollama?.pullStart?.()
-      if (ps) setPull(ps)
-      if (ps?.phase === 'success') void refreshStatus()
+      const terms = await window.dharaDesktop?.gemma?.termsStatus?.()
+      setTermsStatus(terms || null)
+      if (terms && !terms.accepted) {
+        pendingPullAfterAccept.current = true
+        setTermsDialogOpen(true)
+        return
+      }
+      await startPull()
     } catch (err) {
       setPull({
         phase: 'error',
@@ -172,7 +343,11 @@ function LocalModelCard({ applyLocalModel }) {
     setTesting(true)
     setTestNote('Loading the model into memory — this can take a minute on CPU.')
     try {
-      const r = await window.dharaDesktop?.ollama?.testConnection?.()
+      const r = await withTimeout(
+        Promise.resolve(window.dharaDesktop?.ollama?.testConnection?.()),
+        90_000,
+        'Connection test',
+      )
       if (!r) {
         setTestNote('Could not run the connection test.')
         return
@@ -200,22 +375,26 @@ function LocalModelCard({ applyLocalModel }) {
           Run a local model (optional)
         </div>
         <div className="text-sm text-ink-soft">
-          Use Gemma 3 1B on your PC via Ollama. Dhara ships Ollama and starts it when you use this
-          option; the model (~800 MB) downloads on first use. Cloud keys are still recommended on
+          Use Gemma 3 1B on your PC via Ollama. Dhara ships Ollama and starts it when you choose
+          Start below; the model (~800 MB) downloads on first use. Cloud keys are still recommended on
           8 GB machines.
         </div>
       </div>
 
-      {checking && !status ? (
+      {checking && !status && !starting ? (
+        <div className="text-[13px] text-ink-soft">Checking local Ollama…</div>
+      ) : null}
+
+      {starting ? (
         <div className="text-[13px] text-ink-soft">Starting local Ollama…</div>
       ) : null}
 
-      {!checking && !reachable ? (
+      {!checking && !starting && !reachable ? (
         <div className="flex flex-col gap-3">
           <div className="text-[13px] text-ink-soft">
             {bundled
               ? (status?.error
-                || `Bundled Ollama could not start at ${defaults.baseUrl?.replace(/\/v1$/, '') || 'http://127.0.0.1:11434'}. Check the logs, then try again.`)
+                || 'Local Ollama is not running. Click Start when you want to use a local model.')
               : `Ollama is not available at ${defaults.baseUrl?.replace(/\/v1$/, '') || 'http://127.0.0.1:11434'}. This build has no bundled runtime — install Ollama yourself, start it, then check again.`}
           </div>
           <div className="flex flex-wrap gap-3">
@@ -227,8 +406,13 @@ function LocalModelCard({ applyLocalModel }) {
                 Open Ollama download page
               </Button>
             ) : null}
-            <Button variant="secondary" onClick={() => { void refreshStatus() }}>
-              {bundled ? 'Start again' : 'Check again'}
+            {bundled ? (
+              <Button onClick={() => { void startOllama() }} disabled={starting}>
+                Start local Ollama
+              </Button>
+            ) : null}
+            <Button variant="secondary" onClick={() => { void refreshStatus() }} disabled={starting}>
+              Check again
             </Button>
           </div>
         </div>
@@ -342,6 +526,28 @@ function LocalModelCard({ applyLocalModel }) {
           {testNote ? <div className="text-[13px] text-ink-soft">{testNote}</div> : null}
         </div>
       ) : null}
+
+      <GemmaTermsDialog
+        open={termsDialogOpen}
+        status={termsStatus}
+        allowDecline
+        onAccepted={() => {
+          setTermsDialogOpen(false)
+          const shouldPull = pendingPullAfterAccept.current
+          pendingPullAfterAccept.current = false
+          if (shouldPull) void startPull()
+        }}
+        onDeclined={() => {
+          setTermsDialogOpen(false)
+          pendingPullAfterAccept.current = false
+          setPull({
+            phase: 'error',
+            percent: null,
+            status: 'error',
+            error: 'Gemma terms declined — local model download requires acceptance.',
+          })
+        }}
+      />
     </div>
   )
 }
@@ -412,10 +618,6 @@ export default function Settings({
   const [metadataStandard, setMetadataStandard] = useState(getMetadataStandard)
   const [savedMetadataStandard, setSavedMetadataStandard] = useState(getMetadataStandard)
   const [pickingFields, setPickingFields] = useState(false)
-  const [ncoAliases, setNcoAliases] = useState([])
-  const [ncoAliasesLoading, setNcoAliasesLoading] = useState(false)
-  const [ncoAliasesError, setNcoAliasesError] = useState('')
-  const [ncoAliasesBusy, setNcoAliasesBusy] = useState(false)
 
   // AppContext loads the decrypted key from GET /api/llm-key — keep the form in sync.
   useEffect(() => {
@@ -485,7 +687,6 @@ export default function Settings({
   useEffect(() => {
     if (activeTab === 'classification') {
       loadStandards()
-      loadNcoAliases()
     }
   }, [activeTab, loadStandards])
 
@@ -561,59 +762,6 @@ export default function Settings({
       setStandardsError(err.message || 'Could not delete standard')
     } finally {
       setStandardsBusy(false)
-    }
-  }
-
-  const loadNcoAliases = async () => {
-    setNcoAliasesLoading(true)
-    setNcoAliasesError('')
-    try {
-      const res = await fetch('/api/catalogue/nco-aliases', withAuthHeaders())
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(data.detail || 'Failed to load NCO aliases')
-      setNcoAliases(Array.isArray(data.aliases) ? data.aliases : [])
-    } catch (err) {
-      setNcoAliasesError(err.message || 'Failed to load NCO aliases')
-    } finally {
-      setNcoAliasesLoading(false)
-    }
-  }
-
-  const deleteNcoAlias = async (normalizedValue) => {
-    if (!normalizedValue) return
-    setNcoAliasesBusy(true)
-    setNcoAliasesError('')
-    try {
-      const res = await fetch(
-        `/api/catalogue/nco-aliases?normalized_value=${encodeURIComponent(normalizedValue)}`,
-        withAuthHeaders({ method: 'DELETE' }),
-      )
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(data.detail || 'Could not delete alias')
-      await loadNcoAliases()
-    } catch (err) {
-      setNcoAliasesError(err.message || 'Could not delete alias')
-    } finally {
-      setNcoAliasesBusy(false)
-    }
-  }
-
-  const clearLearnedNcoAliases = async () => {
-    if (!window.confirm('Clear all learned (non-seed) NCO aliases? This cannot be undone.')) return
-    setNcoAliasesBusy(true)
-    setNcoAliasesError('')
-    try {
-      const res = await fetch(
-        '/api/catalogue/nco-aliases/clear-learned',
-        withAuthHeaders({ method: 'POST' }),
-      )
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(data.detail || 'Could not clear aliases')
-      await loadNcoAliases()
-    } catch (err) {
-      setNcoAliasesError(err.message || 'Could not clear aliases')
-    } finally {
-      setNcoAliasesBusy(false)
     }
   }
 
@@ -1119,86 +1267,16 @@ export default function Settings({
             {standardsError && (
               <div className="text-[13px] text-coral">{standardsError}</div>
             )}
-
-            <div className="mt-2 flex flex-col gap-3 rounded-xl border border-line bg-[#FBF7EF] p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="text-[13px] font-semibold text-ink">NCO value aliases</div>
-                  <div className="text-[12.5px] text-ink-soft">
-                    Steward-verified mappings reused by Suggest NCO. Conflicts never overwrite silently.
-                  </div>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    className="h-8 rounded-md border border-line bg-white px-3 text-[12.5px] font-semibold text-ink-soft hover:border-teal/40 hover:text-teal disabled:opacity-50"
-                    disabled={ncoAliasesLoading || ncoAliasesBusy}
-                    onClick={loadNcoAliases}
-                  >
-                    Refresh
-                  </button>
-                  <button
-                    type="button"
-                    className="h-8 rounded-md border border-coral/40 bg-white px-3 text-[12.5px] font-semibold text-coral hover:bg-coral/10 disabled:opacity-50"
-                    disabled={ncoAliasesBusy || !ncoAliases.some((a) => a.source !== 'seed')}
-                    onClick={clearLearnedNcoAliases}
-                  >
-                    Clear learned (non-seed)
-                  </button>
-                </div>
-              </div>
-              {ncoAliasesError && <div className="text-[13px] text-coral">{ncoAliasesError}</div>}
-              {ncoAliasesLoading ? (
-                <div className="text-[13px] text-ink-soft">Loading aliases…</div>
-              ) : ncoAliases.length === 0 ? (
-                <div className="text-[13px] text-ink-soft">No learned aliases yet.</div>
-              ) : (
-                <div className="max-h-56 overflow-auto rounded-lg border border-[#d7cdb9] bg-white">
-                  <table className="w-full text-left text-[12.5px]">
-                    <thead className="bg-[#F4EFE3] text-[11px] uppercase tracking-wide text-[#8E9398]">
-                      <tr>
-                        <th className="px-2.5 py-2 font-semibold">Label</th>
-                        <th className="px-2.5 py-2 font-semibold">Code</th>
-                        <th className="px-2.5 py-2 font-semibold">Version</th>
-                        <th className="px-2.5 py-2 font-semibold">Source</th>
-                        <th className="px-2.5 py-2 font-semibold">Updated</th>
-                        <th className="px-2.5 py-2 font-semibold" />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {ncoAliases.map((a) => (
-                        <tr key={a.normalized_value} className="border-t border-[#f1ebdf]">
-                          <td className="px-2.5 py-1.5 font-medium text-ink">{a.normalized_value}</td>
-                          <td className="px-2.5 py-1.5 tabular-nums text-ink">{a.code}</td>
-                          <td className="px-2.5 py-1.5 text-ink-soft">{a.nco_version || '2015'}</td>
-                          <td className="px-2.5 py-1.5 text-ink-soft">{a.source || '—'}</td>
-                          <td className="px-2.5 py-1.5 text-ink-soft">
-                            {a.updated_at ? String(a.updated_at).slice(0, 19) : '—'}
-                          </td>
-                          <td className="px-2.5 py-1.5 text-right">
-                            <button
-                              type="button"
-                              className="text-[12px] font-semibold text-coral hover:underline disabled:opacity-50"
-                              disabled={ncoAliasesBusy}
-                              onClick={() => deleteNcoAlias(a.normalized_value)}
-                            >
-                              Delete
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
           </>
         )}
         </div>
       </div>
 
       {typeof window !== 'undefined' && window.dharaDesktop?.isDesktop ? (
-        <DesktopSupportCard fieldLabelClass={fieldLabelClass} />
+        <>
+          <LicensesCard />
+          <DesktopSupportCard fieldLabelClass={fieldLabelClass} />
+        </>
       ) : null}
 
       <div className="flex flex-col gap-[18px] rounded-2xl border border-line/90 bg-surface p-6">

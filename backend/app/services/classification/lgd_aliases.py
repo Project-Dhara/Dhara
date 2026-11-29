@@ -29,30 +29,32 @@ def _contains(*needles: str) -> NamePredicate:
     return lambda name: any(n in _fold(name) for n in folded)
 
 
+_MCD_CORPS = (
+    "East Delhi Municipal Corporation",
+    "North Delhi Municipal Corporation",
+    "South Delhi Municipal Corporation",
+)
+
 # (alias display text, which official names it should attach to)
 EXTRA_LGD_ALIAS_RULES: Sequence[Tuple[str, NamePredicate]] = (
-    # New Delhi Municipal Council
+    # New Delhi Municipal Council (not the same as N.D.M.C → North corp)
     ("NDMC", _exact("New Delhi Municipal Council")),
     # Cantonment short forms → Sub-District + Cantonment Board (user picks)
     ("Delhi cantt", _contains("Delhi Cantonment")),
     ("Delhi cant", _contains("Delhi Cantonment")),
     # Pre-trifurcation MCD wording → East / North / South (user picks)
-    (
-        "MCD",
-        _exact(
-            "East Delhi Municipal Corporation",
-            "North Delhi Municipal Corporation",
-            "South Delhi Municipal Corporation",
-        ),
-    ),
+    ("MCD", _exact(*_MCD_CORPS)),
+    ("M.C.D.", _exact(*_MCD_CORPS)),
     (
         "Municipal Corporation of Delhi",
-        _exact(
-            "East Delhi Municipal Corporation",
-            "North Delhi Municipal Corporation",
-            "South Delhi Municipal Corporation",
-        ),
+        _exact(*_MCD_CORPS),
     ),
+    # Table10.4-style dotted / compact forms for the three corporations
+    ("E.D.M.C", _exact("East Delhi Municipal Corporation")),
+    ("EDMC", _exact("East Delhi Municipal Corporation")),
+    ("S.D.M.C", _exact("South Delhi Municipal Corporation")),
+    ("SDMC", _exact("South Delhi Municipal Corporation")),
+    ("N.D.M.C", _exact("North Delhi Municipal Corporation")),
 )
 
 

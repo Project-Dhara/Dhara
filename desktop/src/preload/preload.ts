@@ -34,9 +34,21 @@ contextBridge.exposeInMainWorld('dharaDesktop', {
   openLogsFolder: (): Promise<boolean> => ipcRenderer.invoke('app:open-logs'),
   copyDiagnostics: (): Promise<string> => ipcRenderer.invoke('app:copy-diagnostics'),
 
-  // Optional local model (explicit opt-in; may start bundled ollama serve).
+  // Gemma Terms of Use (EmbeddingGemma + optional Ollama gemma3).
+  gemma: {
+    termsStatus: () => ipcRenderer.invoke('gemma:terms-status'),
+    acceptTerms: (displayedHash: string) => ipcRenderer.invoke('gemma:accept-terms', displayedHash),
+    declineTerms: () => ipcRenderer.invoke('gemma:decline-terms'),
+    openExternalTerms: (which?: 'terms' | 'prohibited') =>
+      ipcRenderer.invoke('gemma:open-external-terms', which || 'terms'),
+  },
+
+  // Optional local model (explicit opt-in; ensure starts bundled ollama serve).
   ollama: {
+    /** Probe only — does not spawn Ollama. */
     status: () => ipcRenderer.invoke('ollama:status'),
+    /** Start bundled Ollama if needed, then return status. */
+    ensure: () => ipcRenderer.invoke('ollama:ensure'),
     defaults: () => ipcRenderer.invoke('ollama:defaults'),
     openDownloadPage: (): Promise<boolean> => ipcRenderer.invoke('ollama:open-download'),
     pullStart: () => ipcRenderer.invoke('ollama:pull-start'),

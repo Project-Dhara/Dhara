@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, Optional
 
 from app.services.llm_client import DEFAULT_SELF_HOSTED_MODEL
 from app.services.metadata.excel_facts import (
+    prepare_kyds_for_compact_llm,
     prepare_kyds_for_llm,
     shrink_facts_for_compact_llm,
 )
@@ -37,29 +38,22 @@ METADATA_RESPONSE_FORMAT: Dict[str, Any] = {
     },
 }
 
-COMPACT_INSTRUCTIONS = """You fill a data catalogue form using ONLY the data above.
+# Compact CPU path: LLM only writes long prose; structural fields are prefilled.
+COMPACT_PROSE_FIELDS = ("description", "key_statistics", "remarks")
+
+COMPACT_INSTRUCTIONS = """You write three catalogue fields using ONLY the data above.
 If a value is not clearly supported by the data, use null. Never invent facts or numbers.
 
 Return ONE JSON object with exactly these keys:
-title, product, category, geography, frequency, time_period, data_source, description, last_updated, future_release, key_statistics, remarks
+description, key_statistics, remarks
 
 Rules (keep every value short):
-- title: the table or group title, max 15 words.
-- product: the name of the dataset or product. Not a file format.
-- category: one or two words, e.g. "Population".
-- geography: each place and area type once, e.g. "Urban, Rural, MCD". Never use words like Region, District or Area as a place.
-- frequency: e.g. "Annual" or "Monthly". null if unknown.
-- time_period: e.g. "2023-24". null if unknown.
-- data_source: use dataset_context.department. Never a filename or sheet name.
-- description: 1-2 sentences, max 50 words. Say what the table covers: topic, geography, period, main measures. No sample rows, no lists, no figures.
-- key_statistics: 2-4 short plain sentences with headline figures from the data. Plain text, not JSON.
-- last_updated: null unless stated in the data.
-- future_release: null unless stated in the data.
+- description: 1-2 sentences, max 40 words. Topic, geography, period, main measures. No sample rows, no lists, no figures.
+- key_statistics: 2-3 short plain sentences with headline figures from the data. Plain text, not JSON.
 - remarks: one short sentence about coverage or caveats.
-- product and description must be filled whenever a table title exists.
 
 Example (different data, for format only):
-{"title": "Rainfall by district", "product": "District Rainfall Statistics", "category": "Climate", "geography": "Rural, Urban", "frequency": "Annual", "time_period": "2022", "data_source": "Department of Meteorology", "description": "Annual rainfall recorded in each district, split by rural and urban areas, for 2022.", "last_updated": null, "future_release": null, "key_statistics": "Highest rainfall: 1,240 mm. Lowest: 310 mm.", "remarks": "Figures follow the source tables."}
+{"description": "Annual rainfall by district for 2022, split by rural and urban areas.", "key_statistics": "Highest rainfall: 1,240 mm. Lowest: 310 mm.", "remarks": "Figures follow the source tables."}
 
 Return only the JSON object."""
 
@@ -164,6 +158,25 @@ def use_compact_metadata_prompt(
     return is_small_self_hosted_model(model)
 
 
+_DEFAULT_COMPACT_MAX_TOKENS = 400
+_MIN_COMPACT_MAX_TOKENS = 300
+
+
+def compact_metadata_max_tokens() -> int:
+    """DHARA_METADATA_COMPACT_MAX_TOKENS — default 400 for prose-only compact fills.
+
+    Clamped to 300..4000. Raise only when Stage 4 logs show frequent truncation.
+    """
+    raw = (os.environ.get("DHARA_METADATA_COMPACT_MAX_TOKENS") or "").strip()
+    if not raw:
+        return _DEFAULT_COMPACT_MAX_TOKENS
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_COMPACT_MAX_TOKENS
+    return max(_MIN_COMPACT_MAX_TOKENS, min(value, 4000))
+
+
 def generate_metadata_with_llm(
     excel_facts: Dict[str, Any],
     *,
@@ -177,25 +190,26 @@ def generate_metadata_with_llm(
 
     `complete_fn(prompt, max_tokens, **kwargs)` performs the LLM call — pass
     ``TableExtractor(...)._complete``. When ``compact`` is True, send a shrunk
-    payload and short instructions suited to small local models.
+    prose-only payload with no response_format (avoids Ollama JSON grammar tax).
     """
-    kyds_llm = prepare_kyds_for_llm(kyds)
     if compact:
+        kyds_llm = prepare_kyds_for_compact_llm(kyds)
         facts = shrink_facts_for_compact_llm(excel_facts)
         data_blob = json.dumps(
             {"excel_facts": facts, "dataset_context": kyds_llm},
             default=str,
         )
         # Data first, instructions last (better for tiny models).
+        # No response_format: gemma3:1b is much faster without constrained JSON.
         prompt = f"{data_blob}\n\n{COMPACT_INSTRUCTIONS}"
         return complete_fn(
             prompt,
-            700,
-            response_format=METADATA_RESPONSE_FORMAT,
+            compact_metadata_max_tokens(),
             temperature=0.1,
             deadline_monotonic=deadline_monotonic,
         )
 
+    kyds_llm = prepare_kyds_for_llm(kyds)
     user_content = {"excel_facts": excel_facts, "dataset_context": kyds_llm}
     prompt = f"{_FULL_SYSTEM_PROMPT}\n\n{json.dumps(user_content, default=str)}"
     return complete_fn(
@@ -290,9 +304,11 @@ def parse_llm_metadata_output(llm_output: str) -> Dict[str, Any]:
 
 __all__ = [
     "COMPACT_INSTRUCTIONS",
+    "COMPACT_PROSE_FIELDS",
     "METADATA_FIELDS",
     "METADATA_JSON_SCHEMA",
     "METADATA_RESPONSE_FORMAT",
+    "compact_metadata_max_tokens",
     "generate_metadata_with_llm",
     "is_small_self_hosted_model",
     "metadata_compact_override",

@@ -129,11 +129,15 @@ def _compose_marriage_caption(
     caption: dict,
     banner_rows: List[List[Any]],
     n_cols: int,
+    *,
+    inherited_report: Optional[str] = None,
 ) -> Optional[str]:
     """Prefer report title from banner rows; append district when not All Districts.
 
     Do not seed from ``caption['title']`` first — in-grid caption extraction may
-    already have joined the date-range line as a subtitle.
+    already have joined the date-range line as a subtitle. Stacked district
+    blocks often lack the report line; ``inherited_report`` carries it from an
+    earlier block on the same page.
     """
     report: Optional[str] = None
     district: Optional[str] = None
@@ -157,7 +161,18 @@ def _compose_marriage_caption(
             # Drop a glued date-range subtitle if present.
             parts = [p.strip() for p in raw.split(" — ") if p.strip()]
             kept = [p for p in parts if not is_date_range_row([p])]
-            report = " — ".join(kept) if kept else None
+            # Prefer a descriptive report phrase over a district-only caption.
+            descriptive = [p for p in kept if _is_descriptive_in_grid_title(p)]
+            if descriptive:
+                report = " — ".join(descriptive)
+            elif kept and not district:
+                # Caption may already be district-only; leave report empty so
+                # inherited_report can fill it.
+                maybe = kept[0]
+                if _is_descriptive_in_grid_title(maybe):
+                    report = maybe
+    if not report and inherited_report:
+        report = str(inherited_report).strip() or None
     if report and district and district.lower() not in report.lower():
         return f"{report} — {district}"
     return report or district
@@ -259,13 +274,20 @@ def _recover_stub_from_caption(
         break
     return names, meta
 
-def dataframe_from_extracted_rows(rows: Optional[List[List[Any]]]):
+def dataframe_from_extracted_rows(
+    rows: Optional[List[List[Any]]],
+    *,
+    inherited_marriage_report: Optional[str] = None,
+):
     """
     Build a pandas DataFrame from a pymupdf `tab.extract()` grid, flattening
     multi-row / merged headers when present.
 
     Hierarchy is stored on ``df.attrs["dhara_column_meta"]`` as
     ``[{"name", "header_group", "header_path"}, ...]`` for Preview.
+
+    ``inherited_marriage_report`` seeds Act-wise marriage captions when a
+    stacked district block only has date + district banners.
     """
     import pandas as pd
 
@@ -401,7 +423,12 @@ def dataframe_from_extracted_rows(rows: Optional[List[List[Any]]]):
         body = leading_index + body
     caption = extract_in_grid_caption(padded)
     if leading_banners:
-        composed = _compose_marriage_caption(caption, leading_banners, n_cols)
+        composed = _compose_marriage_caption(
+            caption,
+            leading_banners,
+            n_cols,
+            inherited_report=inherited_marriage_report,
+        )
         if composed:
             caption = {**caption, "title": composed}
     leaf_names, column_meta = _recover_stub_from_caption(

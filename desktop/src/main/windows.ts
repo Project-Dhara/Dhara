@@ -1,5 +1,5 @@
 import * as path from 'node:path'
-import { BrowserWindow, app, session, shell, Menu } from 'electron'
+import { BrowserWindow, app, session, shell, Menu, type WebContents, type WebPreferences } from 'electron'
 import { log } from './logger'
 import { iconPath, rendererFile } from './paths'
 import { ProgressEvent } from './types'
@@ -94,6 +94,70 @@ export class WindowManager {
 
   // ------------------------------------------------------------------ main
 
+  private mainWebPreferences(): WebPreferences {
+    return {
+      preload: path.join(__dirname, '..', 'preload', 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+      // Keep Suggest NCO polls alive while the window is hidden to tray.
+      backgroundThrottling: false,
+      devTools: !app.isPackaged,
+    }
+  }
+
+  private isLocalUrl(url: string): boolean {
+    if (!this.currentOrigin) return false
+    return url === this.currentOrigin || url.startsWith(`${this.currentOrigin}/`)
+  }
+
+  /** Same-origin app pages, or Chromium's interim about:blank for window.open. */
+  private isAppPopupUrl(url: string): boolean {
+    if (this.isLocalUrl(url)) return true
+    return url === 'about:blank' || url.startsWith('about:blank#')
+  }
+
+  /**
+   * Keep navigation in-app; allow same-origin popups (View/Edit editor) with preload
+   * so auth/bridge work. External URLs open in the system browser.
+   */
+  private attachAppNavigationGuards(wc: WebContents): void {
+    wc.on('will-navigate', (e, url) => {
+      if (url === 'about:blank' || url.startsWith('about:blank#')) return
+      if (!this.isLocalUrl(url)) {
+        e.preventDefault()
+        this.openExternalSafe(url)
+      }
+    })
+    wc.setWindowOpenHandler(({ url }) => {
+      if (this.isAppPopupUrl(url)) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            width: 1100,
+            height: 800,
+            minWidth: 720,
+            minHeight: 520,
+            title: 'Dhara',
+            icon: iconPath(),
+            backgroundColor: '#ffffff',
+            autoHideMenuBar: true,
+            webPreferences: this.mainWebPreferences(),
+          },
+        }
+      }
+      this.openExternalSafe(url)
+      return { action: 'deny' }
+    })
+    wc.on('did-create-window', (child) => {
+      this.attachAppNavigationGuards(child.webContents)
+      child.webContents.on('did-fail-load', (_e, code, desc, failedUrl, isMainFrame) => {
+        if (isMainFrame) log.warn(`Child window failed to load ${failedUrl}: ${code} ${desc}`)
+      })
+    })
+  }
+
   private ensureMain(): BrowserWindow {
     if (this.main && !this.main.isDestroyed()) return this.main
     const win = new BrowserWindow({
@@ -105,16 +169,7 @@ export class WindowManager {
       title: 'Dhara',
       icon: iconPath(),
       backgroundColor: '#ffffff',
-      webPreferences: {
-        preload: path.join(__dirname, '..', 'preload', 'preload.js'),
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-        webSecurity: true,
-        // Keep Suggest NCO polls alive while the window is hidden to tray.
-        backgroundThrottling: false,
-        devTools: !app.isPackaged,
-      },
+      webPreferences: this.mainWebPreferences(),
     })
     win.once('ready-to-show', () => win.show())
 
@@ -127,18 +182,7 @@ export class WindowManager {
     })
     win.on('session-end', () => this.onSessionEnd?.())
 
-    // Keep navigation inside the local app; open everything else in the default browser.
-    const isLocal = (url: string) => !!this.currentOrigin && (url === this.currentOrigin || url.startsWith(this.currentOrigin + '/'))
-    win.webContents.on('will-navigate', (e, url) => {
-      if (!isLocal(url)) {
-        e.preventDefault()
-        this.openExternalSafe(url)
-      }
-    })
-    win.webContents.setWindowOpenHandler(({ url }) => {
-      if (!isLocal(url)) this.openExternalSafe(url)
-      return { action: 'deny' }
-    })
+    this.attachAppNavigationGuards(win.webContents)
     win.webContents.on('did-fail-load', (_e, code, desc, url, isMainFrame) => {
       if (isMainFrame) log.warn(`Main window failed to load ${url}: ${code} ${desc}`)
     })

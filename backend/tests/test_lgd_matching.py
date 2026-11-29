@@ -147,8 +147,8 @@ def test_delhi_cantt_alias_offers_cantonment_choices():
 
 
 def test_mcd_alias_offers_east_north_south_corporations():
-    matches = match_lgd_values(["MCD", "Municipal Corporation of Delhi"])
-    for key in ("MCD", "Municipal Corporation of Delhi"):
+    matches = match_lgd_values(["MCD", "Municipal Corporation of Delhi", "M.C.D."])
+    for key in ("MCD", "Municipal Corporation of Delhi", "M.C.D."):
         assert key in matches
         m = matches[key]
         titles = {
@@ -161,4 +161,68 @@ def test_mcd_alias_offers_east_north_south_corporations():
         assert m["ambiguous"] is True
         assert m["auto_fill"] is False
         assert len(m["candidates"]) >= 3
+
+
+def _candidate_titles(match: dict) -> set[str]:
+    return {
+        str(c.get("title") or c.get("name_english") or "")
+        for c in (match.get("candidates") or [])
+    } | {
+        str(match.get("title") or match.get("name_english") or ""),
+    }
+
+
+def test_dotted_corporation_aliases_table10_4():
+    """Sheet-style dotted abbrevs resolve to the correct Delhi corporations."""
+    matches = match_lgd_values(["E.D.M.C", "EDMC", "S.D.M.C", "SDMC", "N.D.M.C", "NDMC"])
+
+    for key in ("E.D.M.C", "EDMC"):
+        assert key in matches
+        titles = _candidate_titles(matches[key])
+        assert "East Delhi Municipal Corporation" in titles
+
+    for key in ("S.D.M.C", "SDMC"):
+        assert key in matches
+        titles = _candidate_titles(matches[key])
+        assert "South Delhi Municipal Corporation" in titles
+
+    assert "N.D.M.C" in matches
+    north_titles = _candidate_titles(matches["N.D.M.C"])
+    assert "North Delhi Municipal Corporation" in north_titles
+    assert "New Delhi Municipal Council" not in north_titles
+
+    assert "NDMC" in matches
+    ndmc_titles = _candidate_titles(matches["NDMC"])
+    assert "New Delhi Municipal Council" in ndmc_titles
+    assert "North Delhi Municipal Corporation" not in ndmc_titles
+
+
+def test_delhi_short_forms_prefer_districts_not_municipal_corps():
+    """North/East/South must be Delhi districts, not NDMC/EDMC/SDMC local bodies."""
+    matches = match_lgd_values(["North", "East", "South", "North East"])
+
+    north = matches["North"]
+    assert str(north.get("code") or north.get("lgd_code")) == "80"
+    assert north.get("entity_type") == "district"
+    assert str(north.get("title") or north.get("name_english")) == "North"
+    assert north["auto_fill"] is True
+    assert "Municipal Corporation" not in str(north.get("title") or "")
+
+    east = matches["East"]
+    assert str(east.get("code") or east.get("lgd_code")) == "78"
+    assert east.get("entity_type") == "district"
+    assert str(east.get("title") or east.get("name_english")) == "East"
+    assert east["auto_fill"] is True
+
+    south = matches["South"]
+    assert str(south.get("code") or south.get("lgd_code")) == "83"
+    assert south.get("entity_type") == "district"
+    assert str(south.get("title") or south.get("name_english")) == "South"
+    assert south["auto_fill"] is True
+
+    ne = matches["North East"]
+    assert str(ne.get("code") or ne.get("lgd_code")) == "81"
+    assert ne.get("entity_type") == "district"
+    assert str(ne.get("title") or ne.get("name_english")) == "North East"
+    assert ne["auto_fill"] is True
 

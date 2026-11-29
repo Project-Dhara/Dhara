@@ -423,7 +423,7 @@ export class ServiceSupervisor extends EventEmitter {
   private async spawnApi(): Promise<void> {
     if (!this.secrets || !this._ports) throw new Error('supervisor not initialised')
     const env = buildBackendEnv('api', this._ports, this.secrets, this.profile)
-    const proc = ManagedProcess.spawn({
+    const proc = await ManagedProcess.spawn({
       name: 'api',
       exe: runtime.pythonExe(),
       args: [
@@ -449,7 +449,7 @@ export class ServiceSupervisor extends EventEmitter {
   private async spawnWorker(): Promise<void> {
     if (!this.secrets || !this._ports) throw new Error('supervisor not initialised')
     const env = buildBackendEnv('worker', this._ports, this.secrets, this.profile)
-    const proc = ManagedProcess.spawn({
+    const proc = await ManagedProcess.spawn({
       name: 'worker',
       exe: runtime.pythonExe(),
       args: ['-m', 'app.workers.job_worker'],

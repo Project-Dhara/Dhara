@@ -42,6 +42,58 @@ export function isLgdColumn(name) {
   return true
 }
 
+/** Compact form for alias / keyword checks (M.C.D. → mcd). */
+function compactLgdToken(text) {
+  return String(text || '').toLowerCase().replace(/[^a-z0-9]+/g, '')
+}
+
+const LGD_VALUE_PHRASE_RE = /\b(?:local\s*bod(?:y|ies)|municipal(?:ity|ities)?|corporations?|councils?|panchayats?|cantonments?|wards?|districts?|tehsils?|taluks?|villages?|sub[-\s]?districts?)\b/i
+
+const LGD_VALUE_COMPACT_ABBREVS = new Set([
+  'mcd', 'ndmc', 'edmc', 'sdmc', 'dmc', 'ncmc', 'mcg', 'ulb',
+])
+
+/**
+ * True when code-list values look like local bodies / admin geography
+ * (e.g. Table10.4 Agency: M.C.D., N.D.M.C, New Delhi Municipal Council).
+ * Does not treat every "Agency" header as LGD by name alone.
+ */
+export function valuesLookLikeLgd(codes) {
+  const distinct = []
+  const seen = new Set()
+  for (const row of codes || []) {
+    const v = String(row?.value ?? '').trim()
+    if (!v) continue
+    const key = v.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    distinct.push(v)
+  }
+  if (!distinct.length) return false
+
+  let hits = 0
+  for (const value of distinct) {
+    if (LGD_VALUE_PHRASE_RE.test(value)) {
+      hits += 1
+      continue
+    }
+    const compact = compactLgdToken(value)
+    if (compact && LGD_VALUE_COMPACT_ABBREVS.has(compact)) {
+      hits += 1
+    }
+  }
+
+  if (hits >= 2) return true
+  if (distinct.length >= 3 && hits / distinct.length >= 0.4) return true
+  return false
+}
+
+/** Show Suggest LGD when the header is geo-named or the values look like LGD entities. */
+export function columnOffersLgdSuggest(name, codes) {
+  if (isOccupationColumn(name)) return false
+  return isLgdColumn(name) || valuesLookLikeLgd(codes)
+}
+
 export function rowMapped(row) {
   return Boolean(String(row?.code || '').trim()) && Boolean(String(row?.definition || '').trim())
 }

@@ -124,6 +124,35 @@ def _ram_ok() -> tuple[bool, str]:
     return True, ""
 
 
+def _gemma_terms_accepted() -> tuple[bool, str]:
+    """True when acceptance file hash matches DHARA_GEMMA_TERMS_EXPECTED_HASH.
+
+    Empty expected hash → no gate (non-desktop / SkipEmbeddings builds).
+    """
+    expected = (os.environ.get("DHARA_GEMMA_TERMS_EXPECTED_HASH") or "").strip().lower()
+    if not expected:
+        return True, ""
+    path = (os.environ.get("DHARA_GEMMA_TERMS_ACCEPTANCE_FILE") or "").strip()
+    if not path:
+        return False, "Gemma terms not accepted"
+    try:
+        import json
+        from pathlib import Path
+
+        raw = Path(path).read_text(encoding="utf-8")
+        data = json.loads(raw)
+        got = str(data.get("hash") or "").strip().lower()
+        accepted_at = data.get("acceptedAt")
+        declined_at = data.get("declinedAt")
+        if declined_at and not accepted_at:
+            return False, "Gemma terms not accepted"
+        if got == expected and accepted_at:
+            return True, ""
+    except Exception:
+        pass
+    return False, "Gemma terms not accepted"
+
+
 def touch_embedder_used() -> None:
     global _EMBEDDER_LAST_USED
     _EMBEDDER_LAST_USED = time.monotonic()
@@ -144,6 +173,18 @@ def load_embedder() -> Any:
     name = (os.environ.get("NCO_EMBEDDING_MODEL") or "").strip()
     if not name:
         set_retrieval_status("keyword-only", "NCO_EMBEDDING_MODEL unset")
+        return None
+
+    # Desktop EmbeddingGemma: require Gemma terms acceptance (hash match).
+    # NCO_EMBEDDING_MODEL stays set; decline / missing accept → keyword-only.
+    # Do not stick _EMBEDDER_TRIED — accept in-app must work on next encode
+    # without restarting the worker.
+    terms_ok, terms_reason = _gemma_terms_accepted()
+    if not terms_ok:
+        logger.warning("Skipping NCO embedder load: %s", terms_reason)
+        set_retrieval_status("keyword-only", terms_reason)
+        with _EMBEDDER_LOCK:
+            _EMBEDDER_TRIED = False
         return None
 
     ok, reason = _ram_ok()

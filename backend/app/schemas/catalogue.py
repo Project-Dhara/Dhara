@@ -92,6 +92,8 @@ class ClassificationColumnUpdateRequest(BaseModel):
     column_names: Optional[List[Any]] = None
     codes: Optional[Any] = None
     expand_aliases: bool = True
+    # When true, drop column_name(s) from stored classifications (Classify skip).
+    remove: bool = False
 
 
 class GroupsDownloadRequest(BaseModel):

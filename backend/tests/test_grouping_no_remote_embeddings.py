@@ -1,6 +1,7 @@
 """Grouping must never call remote OpenAI embeddings; untitled stay singletons."""
 
 from app.services.grouping.embeddings import embed_texts, suggest_untitled_merges
+from app.services.grouping.matching import _base_title
 from app.services.grouping.pdf_grouping import propose_groups_from_table_dicts
 
 
@@ -37,3 +38,38 @@ def test_suggest_untitled_requires_all_cues():
         {"id": "b", "title": "", "domain": "health", "entity": "", "table_type": "indicator"},
     ]
     assert suggest_untitled_merges(tables) == []
+
+
+def test_marriage_report_titles_share_one_base_title():
+    expected = "ACT WISE MARRIAGE REGISTRATION REPORT"
+    assert _base_title("Act Wise Marriage Registration Report") == expected
+    assert _base_title("Act Wise Marriage Registration Report — Central") == expected
+    assert _base_title("Act Wise Marriage Registration Report — Central North") == expected
+    assert _base_title("Act Wise Marriage Registration Report - West") == expected
+    assert _base_title("Act Wise Marriage Registration Report — All Districts") == expected
+
+
+def test_marriage_report_district_variants_group_together_without_llm():
+    tables = [
+        {"id": "a", "title": "Act Wise Marriage Registration Report", "columns": []},
+        {"id": "b", "title": "Act Wise Marriage Registration Report — Central", "columns": []},
+        {"id": "c", "title": "Act Wise Marriage Registration Report — West", "columns": []},
+        {"id": "d", "title": "Act Wise Marriage Registration Report — Central North", "columns": []},
+    ]
+    result = propose_groups_from_table_dicts(tables, api_key=None)
+    assert result["method"] == "title_base"
+    assert len(result["groups"]) == 1
+    group = result["groups"][0]
+    assert group["name"] == "Act Wise Marriage Registration Report"
+    assert {t["id"] for t in group["tables"]} == {"a", "b", "c", "d"}
+
+
+def test_non_marriage_dash_titles_stay_distinct_and_parenthetical_strip_still_works():
+    assert _base_title("Births by Sex — Rural") == "BIRTHS BY SEX — RURAL"
+    assert _base_title("Births by Sex (RURAL)") == "BIRTHS BY SEX"
+    tables = [
+        {"id": "a", "title": "No. of Working Factories", "columns": []},
+        {"id": "b", "title": "Table 6.1 — No. of Working Factories", "columns": []},
+    ]
+    result = propose_groups_from_table_dicts(tables, api_key=None)
+    assert len(result["groups"]) == 2

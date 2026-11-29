@@ -255,9 +255,9 @@ def enqueue_or_attach(
         llm_on=llm_on,
     )
     request = {
-        "values": list(values),
-        "context": context,
-        "llm": llm or {},
+            "values": list(values),
+            "context": context,
+            "llm": llm or {},
         "standard_id": standard_id,
         "alias_counter": alias_counter,
     }

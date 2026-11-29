@@ -13,6 +13,12 @@ import {
   pullStart,
   testLocalModel,
 } from './ollama'
+import {
+  acceptGemmaTerms,
+  declineGemmaTerms,
+  getGemmaTermsStatus,
+  syncGemmaTermsOnStartup,
+} from './gemma-terms'
 import { dirs } from './paths'
 import { ServiceSupervisor } from './supervisor'
 import { WindowManager } from './windows'
@@ -125,7 +131,13 @@ export function registerIpc(sup: ServiceSupervisor, windows: WindowManager, spla
   })
 
   // ------------------------------------------------- optional local LLM (opt-in)
+  // Probe only — do not spawn Ollama on Settings mount (keeps UI responsive).
   ipcMain.handle('ollama:status', async (e) => {
+    assertApp(e, sup)
+    return ollamaStatus({ ensure: false, job: sup.job })
+  })
+  // Explicit start (Start / Download / user intent).
+  ipcMain.handle('ollama:ensure', async (e) => {
     assertApp(e, sup)
     return ollamaStatus({ ensure: true, job: sup.job })
   })
@@ -153,6 +165,35 @@ export function registerIpc(sup: ServiceSupervisor, windows: WindowManager, spla
   ipcMain.handle('ollama:test-connection', async (e) => {
     assertApp(e, sup)
     return testLocalModel({ job: sup.job })
+  })
+
+  // ---------------------------------------------------------------- Gemma terms
+  try {
+    syncGemmaTermsOnStartup()
+  } catch (err) {
+    log.warn(`gemma terms sync failed: ${String(err)}`)
+  }
+  ipcMain.handle('gemma:terms-status', (e) => {
+    assertApp(e, sup)
+    return getGemmaTermsStatus()
+  })
+  ipcMain.handle('gemma:accept-terms', (e, displayedHash: unknown) => {
+    assertApp(e, sup)
+    return acceptGemmaTerms(displayedHash)
+  })
+  ipcMain.handle('gemma:decline-terms', (e) => {
+    assertApp(e, sup)
+    return declineGemmaTerms()
+  })
+  ipcMain.handle('gemma:open-external-terms', async (e, which: unknown) => {
+    assertApp(e, sup)
+    const key = String(which || '')
+    const url =
+      key === 'prohibited'
+        ? 'https://ai.google.dev/gemma/prohibited_use_policy'
+        : 'https://ai.google.dev/gemma/terms'
+    await shell.openExternal(url)
+    return true
   })
 
   // ------------------------------------------------------------------- splash

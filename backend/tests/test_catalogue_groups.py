@@ -1,12 +1,24 @@
 """Unit tests for catalogue group shaping and table code/definition append."""
 from __future__ import annotations
 
+from io import BytesIO
+
+import openpyxl
+
 from app.db.repositories.catalogue import _shape_group_row
-from app.services.catalogue.group_export import append_code_definition_columns
+from app.services.catalogue.group_export import (
+    _dataset_export_table,
+    _leaf_names_from_schema_columns,
+    append_code_definition_columns,
+)
 from app.services.catalogue.summary import (
     catalogue_display_summary,
     is_usable_catalogue_description,
     synthesize_catalogue_summary,
+)
+from app.services.ingestion.wizard.table_export import (
+    build_columns_schema,
+    table_to_excel_bytes,
 )
 
 
@@ -192,3 +204,128 @@ def test_append_second_classified_column_disambiguates():
     assert new_rows[0]["Definition"] == "Teaching"
     assert new_rows[0]["Code"] == "1"
     assert new_rows[0]["Definition (2)"] == "Male"
+
+
+def test_append_skips_empty_code_definition_lists():
+    columns = ["Sex", "Count"]
+    rows = [{"Sex": "Male", "Count": 1}]
+    classifications = {
+        "Sex": [
+            {"value": "Male", "code": "", "definition": ""},
+            {"value": "Female", "code": "", "definition": None},
+        ],
+    }
+    new_cols, new_rows = append_code_definition_columns(columns, rows, classifications)
+    assert new_cols == columns
+    assert "Code" not in new_rows[0]
+
+
+def test_build_columns_schema_preserves_header_path_order():
+    table = {
+        "columns": [
+            {"name": "State", "header_path": ["State"]},
+            {"name": "Male", "header_path": ["URBAN", "Male"]},
+            {"name": "Female", "header_path": ["URBAN", "Female"]},
+            {"name": "col_A", "header_path": ["col_A"]},
+        ],
+        "rows": [["01", "10", "20", ""]],
+    }
+    schema = build_columns_schema(table)
+    names = [c["name"] for c in schema["columns"]]
+    assert names == ["State", "Male", "Female", "col_A"]
+    assert schema["columns"][1]["header_path"] == ["URBAN", "Male"]
+
+
+def test_export_from_schema_keeps_order_multilevel_and_blanks_placeholders():
+    """Simulate catalogue ZIP: schema order + enrichment appended on the right."""
+    schema = {
+        "columns": [
+            {"name": "State", "header_path": ["State"]},
+            {"name": "Male", "header_group": "URBAN", "header_path": ["URBAN", "Male"]},
+            {"name": "Female", "header_group": "URBAN", "header_path": ["URBAN", "Female"]},
+            {"name": "col_J", "header_path": ["col_J"]},
+        ],
+    }
+    rows = [
+        {"State": "01", "Male": "10", "Female": "20", "col_J": "x"},
+    ]
+    leaf = _leaf_names_from_schema_columns(schema["columns"])
+    # JSONB key-walk would reverse / scramble; schema order must win.
+    classifications = {
+        "State": [{"value": "01", "code": "DL", "definition": "Delhi"}],
+        "SkippedDim": [{"value": "a", "code": "", "definition": ""}],
+    }
+    new_leaf, new_rows = append_code_definition_columns(leaf, rows, classifications)
+    assert new_leaf[:4] == leaf
+    assert new_leaf[4:] == ["LGD codes", "Definition"]
+    assert "SkippedDim" not in "".join(new_leaf)
+
+    export_columns = list(schema["columns"])
+    for name in new_leaf[len(leaf):]:
+        export_columns.append({"name": name, "header_path": [name]})
+    table = {
+        "title": "Parity",
+        "columns": export_columns,
+        "rows": new_rows,
+    }
+    wb = openpyxl.load_workbook(BytesIO(table_to_excel_bytes(table)))
+    ws = wb.active
+    # Multi-level URBAN band
+    assert ws.cell(1, 2).value == "URBAN"
+    assert ws.cell(2, 2).value == "Male"
+    assert ws.cell(2, 3).value == "Female"
+    assert "B1:C1" in {str(r) for r in ws.merged_cells.ranges}
+    # Placeholder leaf blanked (depth-2 grid: leaf on row 2)
+    assert ws.cell(2, 4).value in (None, "")
+    # Body still present under placeholder column
+    assert ws.cell(3, 4).value == "x"
+    # Enrichment on the right (single-level path spans header depth)
+    assert ws.cell(1, 5).value == "LGD codes"
+    assert new_rows[0]["LGD codes"] == "DL"
+    assert new_rows[0]["Definition"] == "Delhi"
+
+
+def test_dataset_export_table_uses_columns_schema(monkeypatch):
+    """_dataset_export_table prefers columns_schema over row key order."""
+    fake_rows = [
+        # Deliberately reverse-looking key order in the dict
+        {"Female": "20", "Male": "10", "State": "01"},
+    ]
+
+    class _Cur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, *a, **k):
+            return None
+
+        def fetchall(self):
+            return [{"row_data": fake_rows[0]}]
+
+    class _Conn:
+        def cursor(self, cursor_factory=None):
+            return _Cur()
+
+    monkeypatch.setattr(
+        "app.services.catalogue.group_export._rows_from_dataset",
+        lambda conn, dataset_id: fake_rows,
+    )
+    ds = {
+        "dataset_id": "DS1",
+        "title": "T",
+        "table_id": "T1",
+        "columns_schema": {
+            "columns": [
+                {"name": "State", "header_path": ["State"]},
+                {"name": "Male", "header_path": ["URBAN", "Male"]},
+                {"name": "Female", "header_path": ["URBAN", "Female"]},
+            ],
+        },
+    }
+    table = _dataset_export_table(_Conn(), ds)
+    names = [c["name"] for c in table["columns"]]
+    assert names == ["State", "Male", "Female"]
+    assert table["columns"][1]["header_path"] == ["URBAN", "Male"]

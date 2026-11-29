@@ -203,7 +203,9 @@ export function clearStashedConsoleTable(uid) {
 export function openConsoleTableEditor(table) {
   if (!table?._uid || typeof window === 'undefined') return
   stashConsoleTableForEdit(table)
-  const url = `/console/preview/edit?tableUid=${encodeURIComponent(table._uid)}`
+  const path = `/console/preview/edit?tableUid=${encodeURIComponent(table._uid)}`
+  // Absolute same-origin URL so desktop Electron allows the editor popup.
+  const url = new URL(path, window.location.origin).href
   window.open(url, '_blank')
 }
 

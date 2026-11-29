@@ -1,4 +1,4 @@
-import { ChildProcess, spawn, spawnSync } from 'node:child_process'
+import { ChildProcess, spawn } from 'node:child_process'
 import * as fs from 'node:fs'
 import { helperScript } from './paths'
 import { log, RotatingFile } from './logger'
@@ -49,10 +49,50 @@ function b64Json(value: unknown): string {
   return Buffer.from(JSON.stringify(value), 'utf8').toString('base64')
 }
 
+/**
+ * Env keys that differ from `process.env`. The PowerShell helper already inherits
+ * Node's environment; sending the full map as base64 JSON can take tens of seconds
+ * under `npm run start` (huge PATH / npm vars) and was timing out the 30s helper.
+ */
+function envOverridesForHelper(env: NodeJS.ProcessEnv | undefined): Record<string, string> {
+  if (!env) return {}
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v !== 'string') continue
+    if (process.env[k] !== v) out[k] = v
+  }
+  return out
+}
+
+function parseHelperOkPid(output: string): number | null {
+  const okLine = output
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .reverse()
+    .find((l) => l.startsWith('OK ') || l.startsWith('ERR '))
+  if (!okLine || !okLine.startsWith('OK ')) return null
+  const childPid = Number(okLine.slice(3).trim())
+  if (!Number.isInteger(childPid) || childPid <= 0) return null
+  return childPid
+}
+
+function parseHelperErr(output: string): string | null {
+  const errLine = output
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .reverse()
+    .find((l) => l.startsWith('ERR '))
+  return errLine ? errLine.slice(4).trim() || errLine : null
+}
+
 /** True when the exe is a Windows GUI-subsystem binary that never allocates a console. */
 function isWindowsGuiSubsystemExe(exe: string): boolean {
   return /pythonw\.exe$/i.test(exe)
 }
+
+const WINDOWS_NO_WINDOW_HELPER_TIMEOUT_MS = 60_000
 
 /**
  * A long-lived child process.
@@ -115,7 +155,7 @@ export class ManagedProcess {
     })
   }
 
-  static spawn(opts: SpawnOptions): ManagedProcess {
+  static async spawn(opts: SpawnOptions): Promise<ManagedProcess> {
     rotateIfLarge(opts.logFile, opts.maxLogBytes)
     fs.appendFileSync(
       opts.logFile,
@@ -162,74 +202,118 @@ export class ManagedProcess {
    * Start a Windows console-subsystem process with CreateNoWindow (no terminal).
    * Helper exits immediately; we track the child by PID. Logging must not rely on inherited
    * stdout — Postgres uses logging_collector; prefer pythonw for Python services.
+   *
+   * Uses async spawn (not spawnSync) so the Electron main process stays responsive.
+   * Resolves as soon as the helper prints `OK <pid>` (does not wait for helper exit).
    */
-  private static spawnWindowsNoWindow(opts: SpawnOptions): ManagedProcess {
+  private static spawnWindowsNoWindow(opts: SpawnOptions): Promise<ManagedProcess> {
     const script = helperScript('start-no-window.ps1')
-    const envForChild: Record<string, string> = {}
-    const source = opts.env ?? process.env
-    for (const [k, v] of Object.entries(source)) {
-      if (typeof v === 'string') envForChild[k] = v
-    }
+    // PowerShell inherits Node's env; only send overrides (e.g. PGDATA) to keep JSON tiny.
+    const envOverrides = envOverridesForHelper(opts.env)
 
-    const result = spawnSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-WindowStyle',
-        'Hidden',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        script,
-        '-Exe',
-        opts.exe,
-        '-ArgsBase64',
-        b64Json(opts.args),
-        '-Cwd',
-        opts.cwd || '',
-        '-EnvBase64',
-        b64Json(envForChild),
-      ],
-      {
+    const psArgs = [
+      '-NoProfile',
+      '-NonInteractive',
+      '-WindowStyle',
+      'Hidden',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      script,
+      '-Exe',
+      opts.exe,
+      '-ArgsBase64',
+      b64Json(opts.args),
+      '-Cwd',
+      opts.cwd || '',
+      '-EnvBase64',
+      b64Json(envOverrides),
+    ]
+
+    return new Promise((resolve, reject) => {
+      const helper = spawn('powershell.exe', psArgs, {
         windowsHide: true,
-        encoding: 'utf8',
-        timeout: 30000,
-      },
-    )
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: process.env,
+      })
+      let output = ''
+      let settled = false
 
-    const combined = `${result.stdout || ''}\n${result.stderr || ''}`.trim()
-    const okLine = combined
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .reverse()
-      .find((l) => l.startsWith('OK ') || l.startsWith('ERR '))
-
-    if (!okLine || !okLine.startsWith('OK ')) {
-      const msg = okLine || combined || `helper exit ${result.status}`
-      try {
-        fs.appendFileSync(opts.logFile, `\n[spawn error] ${msg}\n`)
-      } catch {
-        /* ignore */
+      const fail = (msg: string) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        try {
+          fs.appendFileSync(opts.logFile, `\n[spawn error] ${msg}\n`)
+        } catch {
+          /* ignore */
+        }
+        log.error(`${opts.name} spawn error: ${msg}`)
+        try {
+          if (helper.pid && isPidAlive(helper.pid)) void killTree(helper.pid)
+        } catch {
+          /* ignore */
+        }
+        reject(new Error(`${opts.name} spawn failed: ${msg}`))
       }
-      log.error(`${opts.name} spawn error: ${msg}`)
-      return new ManagedProcess(opts, null, undefined)
-    }
 
-    const childPid = Number(okLine.slice(3).trim())
-    if (!Number.isInteger(childPid) || childPid <= 0) {
-      log.error(`${opts.name} spawn error: bad pid line ${okLine}`)
-      return new ManagedProcess(opts, null, undefined)
-    }
+      const succeed = (childPid: number) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        log.info(`${opts.name} started hidden (pid ${childPid})`)
+        try {
+          fs.appendFileSync(opts.logFile, `[hidden start] pid=${childPid}\n`)
+        } catch {
+          /* ignore */
+        }
+        // Helper should exit on its own after Write-Output OK; do not killTree
+        // (that can take down the newly started postgres/ollama child).
+        resolve(new ManagedProcess(opts, null, childPid))
+      }
 
-    log.info(`${opts.name} started hidden (pid ${childPid})`)
-    try {
-      fs.appendFileSync(opts.logFile, `[hidden start] pid=${childPid}\n`)
-    } catch {
-      /* ignore */
-    }
-    return new ManagedProcess(opts, null, childPid)
+      const considerOutput = () => {
+        const pid = parseHelperOkPid(output)
+        if (pid != null) {
+          succeed(pid)
+          return
+        }
+        const err = parseHelperErr(output)
+        if (err) fail(err)
+      }
+
+      const onData = (d: Buffer) => {
+        if (output.length < 256 * 1024) output += d.toString()
+        considerOutput()
+      }
+      helper.stdout?.on('data', onData)
+      helper.stderr?.on('data', onData)
+
+      const timer = setTimeout(() => {
+        // Last chance: OK may have arrived without a close event.
+        const pid = parseHelperOkPid(output)
+        if (pid != null) {
+          succeed(pid)
+          return
+        }
+        fail(`hidden-start helper timed out (${WINDOWS_NO_WINDOW_HELPER_TIMEOUT_MS / 1000}s)`)
+      }, WINDOWS_NO_WINDOW_HELPER_TIMEOUT_MS)
+
+      helper.on('error', (err) => {
+        fail(err.message)
+      })
+
+      helper.on('close', (code) => {
+        if (settled) return
+        const pid = parseHelperOkPid(output)
+        if (pid != null) {
+          succeed(pid)
+          return
+        }
+        const err = parseHelperErr(output)
+        fail(err || output.trim() || `helper exit ${code}`)
+      })
+    })
   }
 
   get hasExited(): boolean {

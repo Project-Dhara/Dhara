@@ -259,7 +259,7 @@ export class PostgresService {
     }
 
     this.writeProfile(port, profile)
-    const proc = ManagedProcess.spawn({
+    const proc = await ManagedProcess.spawn({
       name: 'postgres',
       exe: runtime.pgBin('postgres.exe'),
       args: ['-D', dirs.pgdata()],

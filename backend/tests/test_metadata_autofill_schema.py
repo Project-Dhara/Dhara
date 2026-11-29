@@ -62,12 +62,16 @@ def test_compact_heuristic_and_override(monkeypatch):
     monkeypatch.delenv("DHARA_METADATA_COMPACT", raising=False)
 
 
-def test_generate_compact_passes_schema_and_low_tokens():
+def test_generate_compact_no_schema_and_prose_only():
     calls = []
 
     def complete_fn(prompt, max_tokens, **kwargs):
         calls.append((prompt, max_tokens, kwargs))
-        return json.dumps({f: None for f in METADATA_FIELDS})
+        return json.dumps({
+            "description": "Short summary.",
+            "key_statistics": "n = 10",
+            "remarks": "Follow source tables.",
+        })
 
     generate_metadata_with_llm(
         {"sheets": [{"sheet_name": "s", "tables": [{"title_context": "T", "column_names": ["a"], "sample_rows": []}]}]},
@@ -78,9 +82,11 @@ def test_generate_compact_passes_schema_and_low_tokens():
     )
     assert len(calls) == 1
     prompt, max_tokens, kwargs = calls[0]
-    assert max_tokens == 700
+    assert max_tokens == 400
     assert kwargs.get("temperature") == 0.1
-    assert kwargs.get("response_format") == METADATA_RESPONSE_FORMAT
+    # No constrained JSON — largest CPU win for gemma3:1b.
+    assert "response_format" not in kwargs
+    assert "description, key_statistics, remarks" in prompt
     assert "Return only the JSON object." in prompt
     # Data first: JSON blob before instructions.
     assert prompt.strip().startswith("{")

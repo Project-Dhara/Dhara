@@ -52,6 +52,9 @@ export function clearClassifyDraft() {
  */
 export function overlayClassifyDraft(serverState, draft, metadataIds) {
   if (!draft || !metadataIdsMatch(draft.metadataIds, metadataIds)) return null
+  const skippedFromDraft = Array.isArray(draft.skippedColumns)
+    ? draft.skippedColumns.map((n) => String(n || '').trim()).filter(Boolean)
+    : []
   return {
     selectedCol: draft.selectedCol ?? serverState.selectedCol,
     columnCodes: { ...(serverState.columnCodes || {}), ...(draft.columnCodes || {}) },
@@ -62,5 +65,8 @@ export function overlayClassifyDraft(serverState, draft, metadataIds) {
     aliasVerified: { ...(serverState.aliasVerified || {}), ...(draft.aliasVerified || {}) },
     ruleState: { ...(serverState.ruleState || {}), ...(draft.ruleState || {}) },
     openRule: draft.openRule !== undefined ? draft.openRule : serverState.openRule,
+    skippedColumns: skippedFromDraft.length
+      ? skippedFromDraft
+      : (serverState.skippedColumns || []),
   }
 }

@@ -64,6 +64,8 @@ class Dataset(Base):
     classifications: Mapped[dict[str, Any] | None] = mapped_column(JSONB, server_default="{}")
     concepts: Mapped[list[str] | None] = mapped_column(ARRAY(Text), server_default="{}")
     age_column_keys: Mapped[dict[str, Any] | None] = mapped_column(JSONB, server_default="{}")
+    # Ordered Preview columns + header_path / raw_header_rows for catalogue ZIP.
+    columns_schema: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     source_excel: Mapped[str | None] = mapped_column(Text)
     original_excel: Mapped[str | None] = mapped_column(Text)
     user_email: Mapped[str | None] = mapped_column(Text)

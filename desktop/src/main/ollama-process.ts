@@ -90,7 +90,7 @@ export async function ensureOllamaRunning(job?: JobObject | null): Promise<Ensur
     const cwd = runtime.ollamaDir()
     log.info(`starting bundled ollama serve (${exe})`)
 
-    proc = ManagedProcess.spawn({
+    proc = await ManagedProcess.spawn({
       name: 'ollama',
       exe,
       args: ['serve'],

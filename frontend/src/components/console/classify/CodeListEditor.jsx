@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import { isLgdColumn, isOccupationColumn, relatedAliasCount } from '../../../lib/classifyColumns'
+import { columnOffersLgdSuggest, isOccupationColumn, relatedAliasCount } from '../../../lib/classifyColumns'
 import NcoSuggestPanel from './NcoSuggestPanel'
 import LgdSuggestPanel from './LgdSuggestPanel'
 
@@ -19,6 +19,8 @@ export default function CodeListEditor({
   column,
   codes,
   dirty,
+  skipped = false,
+  onUnskip,
   fillAiLoading,
   fillAiError,
   onFillAi,
@@ -47,7 +49,7 @@ export default function CodeListEditor({
   onGoNcoSettings,
 }) {
   const occupation = isOccupationColumn(column.name)
-  const geography = !occupation && isLgdColumn(column.name)
+  const geography = !skipped && columnOffersLgdSuggest(column.name, codes)
   const panelKey = `${column._metadataId || ''}:${column.name}`
   const [previewOpen, setPreviewOpen] = useState(false)
   const wasNcoLoading = useRef(false)
@@ -127,21 +129,33 @@ export default function CodeListEditor({
             {relatedAliasCount(column) > 0
               ? ` · ${relatedAliasCount(column)} related in harmonisation`
               : column.note ? ` · ${column.note}` : ''}
+            {skipped ? ' · skipped for code-definition assignment' : ''}
             {fillAiError ? ` · ${fillAiError}` : ''}
-            {highlightIncomplete ? ' · empty fields highlighted' : ''}
+            {highlightIncomplete && !skipped ? ' · empty fields highlighted' : ''}
           </div>
         </div>
         <div className="flex flex-none flex-wrap items-center justify-end gap-2">
-          <button
-            type="button"
-            className="h-8 rounded-md border-0 bg-teal px-3 text-[12.5px] font-semibold text-white transition-colors hover:enabled:bg-teal-dark disabled:cursor-default disabled:bg-[#ece4d6] disabled:text-[#a49c8e]"
-            disabled={fillAiLoading || !codes.length}
-            onClick={onFillAi}
-            title="Fill definitions for this column (codes stay manual unless NCO matching fills them)"
-          >
-            {fillAiLoading ? 'Filling…' : 'Fill with AI'}
-          </button>
-          {occupation && (
+          {skipped ? (
+            <button
+              type="button"
+              className="h-8 rounded-md border border-line bg-white px-3 text-[12.5px] font-semibold text-ink-soft transition-colors hover:border-teal/40 hover:text-teal-deep"
+              onClick={onUnskip}
+              title="Include this column again for code and definition assignment"
+            >
+              Unskip
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="h-8 rounded-md border-0 bg-teal px-3 text-[12.5px] font-semibold text-white transition-colors hover:enabled:bg-teal-dark disabled:cursor-default disabled:bg-[#ece4d6] disabled:text-[#a49c8e]"
+              disabled={fillAiLoading || !codes.length}
+              onClick={onFillAi}
+              title="Fill definitions for this column (codes stay manual unless NCO matching fills them)"
+            >
+              {fillAiLoading ? 'Filling…' : 'Fill with AI'}
+            </button>
+          )}
+          {!skipped && occupation && (
             <>
               <button
                 type="button"
@@ -162,7 +176,7 @@ export default function CodeListEditor({
               </button>
             </>
           )}
-          {geography && (
+          {!skipped && geography && (
             <>
               <button
                 type="button"
@@ -257,20 +271,26 @@ export default function CodeListEditor({
                       className={missingCode || multiPick ? fieldMissingClass : fieldClass}
                       type="text"
                       value={row.code}
+                      disabled={skipped}
+                      readOnly={skipped}
                       onChange={(e) => onCodeFieldChange(i, 'code', e.target.value)}
                       title={
-                        ncoNotOccupation
-                          ? 'Not an occupation'
-                          : (lgdAmbiguous
-                            ? 'Multiple LGD codes — open Show results to pick one'
-                            : (ncoAmbiguous
-                              ? 'Multiple NCO codes — open Show results to pick one'
-                              : (row.code || (missingCode ? 'Code required' : ''))))
+                        skipped
+                          ? 'Column skipped — Unskip to edit'
+                          : (ncoNotOccupation
+                            ? 'Not an occupation'
+                            : (lgdAmbiguous
+                              ? 'Multiple LGD codes — open Show results to pick one'
+                              : (ncoAmbiguous
+                                ? 'Multiple NCO codes — open Show results to pick one'
+                                : (row.code || (missingCode ? 'Code required' : '')))))
                       }
                       placeholder={
-                        ncoNotOccupation
-                          ? 'Not an occupation'
-                          : (multiPick ? 'Pick code' : (missingCode ? 'Code required' : ''))
+                        skipped
+                          ? ''
+                          : (ncoNotOccupation
+                            ? 'Not an occupation'
+                            : (multiPick ? 'Pick code' : (missingCode ? 'Code required' : '')))
                       }
                     />
                   </td>
@@ -292,9 +312,11 @@ export default function CodeListEditor({
                       className={missingDefinition ? fieldMissingClass : fieldClass}
                       type="text"
                       value={row.definition}
+                      disabled={skipped}
+                      readOnly={skipped}
                       onChange={(e) => onCodeFieldChange(i, 'definition', e.target.value)}
-                      title={row.definition || (missingDefinition ? 'Definition required' : '')}
-                      placeholder={missingDefinition ? 'Definition required' : ''}
+                      title={skipped ? 'Column skipped — Unskip to edit' : (row.definition || (missingDefinition ? 'Definition required' : ''))}
+                      placeholder={skipped ? '' : (missingDefinition ? 'Definition required' : '')}
                     />
                   </td>
                 </tr>
@@ -305,8 +327,12 @@ export default function CodeListEditor({
       </div>
 
       <div className="flex items-center justify-between gap-3 px-[18px] pb-3.5 pt-1">
-        <span className="text-[12.5px] text-ink-soft">Code and definition can be edited. Values come from the data and stay fixed.</span>
-        <button className={saveBtnClass} disabled={!dirty} onClick={onSave}>Save changes</button>
+        <span className="text-[12.5px] text-ink-soft">
+          {skipped
+            ? 'This column is skipped for code-definition assignment. Unskip to edit.'
+            : 'Code and definition can be edited. Values come from the data and stay fixed.'}
+        </span>
+        <button className={saveBtnClass} disabled={skipped || !dirty} onClick={onSave}>Save changes</button>
       </div>
 
       {occupation && (

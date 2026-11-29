@@ -1,10 +1,22 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { gemmaAcceptanceEnv } from './gemma-terms'
 import { dirs, runtime, runtimeRoot } from './paths'
 import { LOOPBACK } from './ports'
 import { PG_DATABASE, PG_USER } from './postgres'
 import { Secrets } from './runtime-state'
 import { Ports, RamProfile } from './types'
+
+function gemmaAcceptanceEnvSafe(): Record<string, string> {
+  try {
+    return gemmaAcceptanceEnv()
+  } catch {
+    return {
+      DHARA_GEMMA_TERMS_ACCEPTANCE_FILE: '',
+      DHARA_GEMMA_TERMS_EXPECTED_HASH: '',
+    }
+  }
+}
 
 interface Tuning {
   pdfCpuWorkers: number
@@ -145,6 +157,8 @@ export function buildBackendEnv(
     // Gemma needs more headroom than BGE-small; fall back to keyword-only if tight.
     NCO_EMBEDDING_MIN_RAM_MB: profile === 'large' ? '900' : '1200',
     NCO_EMBEDDING_IDLE_SEC: '480',
+    // Acceptance gate for EmbeddingGemma (loader checks hash; model path stays set).
+    ...gemmaAcceptanceEnvSafe(),
     // Client poll budget after claim; worker max must stay higher for late done-cache.
     DHARA_NCO_MATCH_TIMEOUT_SEC: '600',
     DHARA_NCO_WORKER_MAX_SEC: '720',
@@ -158,6 +172,12 @@ export function buildBackendEnv(
     DHARA_WORKER_POLL_SECONDS: '1.5',
     DHARA_JOB_WORKERS: '1',
     DHARA_RAM_PROFILE: profile,
+    // Stage 4 metadata autofill (CPU/Ollama): keep model loaded across groups;
+    // warm once while the steward reads the metadata screen. Expiry is Ollama's
+    // keep_alive window (not indefinite). Raise COMPACT_MAX_TOKENS / WORKERS
+    // only after Stage 4 logs justify it across multiple timed runs.
+    DHARA_OLLAMA_KEEP_ALIVE: '30m',
+    DHARA_METADATA_WARMUP: '1',
   }
 
   if (role === 'api') {

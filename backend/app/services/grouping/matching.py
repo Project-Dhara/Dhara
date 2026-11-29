@@ -35,6 +35,8 @@ for a human to review before anything is pushed.
 import re
 from typing import Dict, Optional
 
+from app.services.classification.title_places import _norm_space
+
 ROMAN_TO_INT = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7, "VIII": 8, "IX": 9, "X": 10}
 
 
@@ -103,12 +105,30 @@ def _distinguishing_word(description: str, others: list) -> str:
     return None
 
 
+_MARRIAGE_REPORT_PREFIX = "act wise marriage registration report"
+
+
+def _strip_marriage_report_place_suffix(title: str) -> str:
+    """Collapse ``Report - District`` marriage banners to the shared report title."""
+    raw = _norm_space(title or "")
+    if not raw:
+        return raw
+    parts = [p.strip() for p in re.split(r"\s+[—–-]\s+", raw) if p.strip()]
+    if len(parts) < 2:
+        return raw
+    head = _norm_space(" - ".join(parts[:-1]))
+    if not head.lower().startswith(_MARRIAGE_REPORT_PREFIX):
+        return raw
+    return head
+
+
 def _base_title(title: str) -> str:
     """Strips a trailing parenthetical qualifier, e.g. "INFANT DEATHS BY ...
     (URBAN)" -> "INFANT DEATHS BY ...", so an urban/rural (or similar) split
     of the same table collapses to one base title. Ported from the
     notebook's Stage 3 `auto_group_tables`."""
     base = re.sub(r"\s*\([^)]*\)\s*$", "", title or "").strip()
+    base = _strip_marriage_report_place_suffix(base)
     base = re.sub(r"\s+", " ", base).upper()
     return base or (title or "").strip().upper()
 

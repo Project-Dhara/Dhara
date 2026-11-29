@@ -327,17 +327,29 @@ function applyMetadataPatches(groups, metaPatches, indexMap = null) {
   return { groups: nextGroups, aiFilledFieldsByGroup }
 }
 
+function isAutofillWaitingError(err) {
+  if (!err || typeof err !== 'object') return false
+  if (err.waiting || err.code === 'waiting_for_file') return true
+  const msg = String(err.error || '').toLowerCase()
+  return msg.includes('waiting for the current file')
+}
+
 function buildAutofillToast({
   llmAutofillSkippedNoKey,
   autofillErrors,
   filledCount,
   llmFilledCount,
   cancelled,
+  waiting,
+  waitingMessage,
 }) {
   if (cancelled) {
     return llmFilledCount > 0
       ? `Auto-fill cancelled after ${llmFilledCount} group${llmFilledCount !== 1 ? 's' : ''}. Remaining groups need manual entry.`
       : 'Auto-fill cancelled. Fill metadata manually below.'
+  }
+  if (waiting || (Array.isArray(autofillErrors) && autofillErrors.some(isAutofillWaitingError))) {
+    return waitingMessage || 'waiting for the current file to finish'
   }
   if (llmAutofillSkippedNoKey) {
     return 'Add an LLM API key in Settings to auto-fill metadata, or fill fields manually on the next step.'
@@ -354,6 +366,31 @@ function buildAutofillToast({
     return `AI auto-filled metadata for ${llmFilledCount} group${llmFilledCount !== 1 ? 's' : ''}.`
   }
   return null
+}
+
+/**
+ * Best-effort self-hosted model warm-up. Backend no-ops unless DHARA_METADATA_WARMUP=1.
+ */
+export async function warmMetadataLlm({
+  withAuthHeaders,
+  withLlmKeyHeaders,
+  signal = null,
+} = {}) {
+  try {
+    const res = await fetch(
+      '/api/catalogue/warm-llm',
+      withAuthHeaders(withLlmKeyHeaders({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+        signal,
+      })),
+    )
+    if (!res.ok) return { ok: false, warmed: false }
+    return res.json()
+  } catch {
+    return { ok: false, warmed: false }
+  }
 }
 
 async function postFillGroupMetadata(groups, {
@@ -383,8 +420,9 @@ async function postFillGroupMetadata(groups, {
 
 /**
  * Call /api/catalogue/fill-group-metadata and merge patches into matchResult.
- * Self-hosted: fills one group at a time with onProgress + AbortSignal support.
- * Returns { matchResult, toast, ok, cancelled }.
+ * Always one bulk POST (cloud parallelizes server-side; self-hosted stays serial
+ * workers=1) so KYDS / credentials / facts setup is not repeated per group.
+ * Returns { matchResult, toast, ok, cancelled, waiting }.
  */
 export async function fillGroupMetadataForMatchResult(matchResult, {
   withAuthHeaders,
@@ -395,165 +433,135 @@ export async function fillGroupMetadataForMatchResult(matchResult, {
   signal = null,
 }) {
   const groups = Array.isArray(matchResult.groups) ? matchResult.groups : []
+  const total = Math.max(groups.length, 1)
 
-  // Cloud / single-group: one bulk request (server may still parallelize).
-  if (!isSelfHosted || groups.length <= 1) {
-    onProgress?.({ current: 1, total: Math.max(groups.length, 1), label: groups[0]?.file_name || groups[0]?.name || '' })
-    try {
-      const data = await postFillGroupMetadata(groups, {
-        withAuthHeaders,
-        withLlmKeyHeaders,
-        getMetadataStandard,
-        signal,
+  if (isSelfHosted && groups.length > 1) {
+    onProgress?.({
+      current: 0,
+      total,
+      label: '',
+      bulk: true,
+      message: `Auto-filling ${groups.length} groups on the local model…`,
+    })
+  } else {
+    onProgress?.({
+      current: 1,
+      total,
+      label: groups[0]?.file_name || groups[0]?.name || '',
+    })
+  }
+
+  try {
+    const data = await postFillGroupMetadata(groups, {
+      withAuthHeaders,
+      withLlmKeyHeaders,
+      getMetadataStandard,
+      signal,
+    })
+    const autofillErrors = Array.isArray(data.autofill_errors) ? data.autofill_errors : []
+    const waiting = Boolean(data.autofill_waiting) || autofillErrors.some(isAutofillWaitingError)
+    const waitingMessage = data.autofill_waiting_message
+      || (waiting ? 'waiting for the current file to finish' : null)
+    const cancelledPartial = autofillErrors.some(
+      (e) => e?.cancelled || String(e?.error || '').toLowerCase() === 'cancelled',
+    )
+    const metaPatches = Array.isArray(data.group_metadata) ? data.group_metadata : null
+    let nextGroups = groups
+    let aiFilledFieldsByGroup = {}
+    if (metaPatches) {
+      ;({ groups: nextGroups, aiFilledFieldsByGroup } = applyMetadataPatches(groups, metaPatches))
+    } else if (Array.isArray(data.groups) && data.groups.length === groups.length) {
+      nextGroups = groups.map((g, i) => ({
+        ...g,
+        file_name: data.groups[i]?.file_name || g.file_name,
+        metadata: data.groups[i]?.metadata && Object.keys(data.groups[i].metadata).length
+          ? { ...(g.metadata || {}), ...data.groups[i].metadata }
+          : g.metadata,
+        llm_filled: Boolean(data.groups[i]?._llm_filled || data.groups[i]?.llm_filled),
+        llm_filled_fields: data.groups[i]?._llm_filled_fields || data.groups[i]?.llm_filled_fields || [],
+      }))
+      nextGroups.forEach((g, i) => {
+        if (g.llm_filled) aiFilledFieldsByGroup[i] = g.llm_filled_fields || []
       })
-      const autofillErrors = Array.isArray(data.autofill_errors) ? data.autofill_errors : []
-      const metaPatches = Array.isArray(data.group_metadata) ? data.group_metadata : null
-      let nextGroups = groups
-      let aiFilledFieldsByGroup = {}
-      if (metaPatches) {
-        ;({ groups: nextGroups, aiFilledFieldsByGroup } = applyMetadataPatches(groups, metaPatches))
-      } else if (Array.isArray(data.groups) && data.groups.length === groups.length) {
-        nextGroups = groups.map((g, i) => ({
-          ...g,
-          file_name: data.groups[i]?.file_name || g.file_name,
-          metadata: data.groups[i]?.metadata && Object.keys(data.groups[i].metadata).length
-            ? { ...(g.metadata || {}), ...data.groups[i].metadata }
-            : g.metadata,
-          llm_filled: Boolean(data.groups[i]?._llm_filled || data.groups[i]?.llm_filled),
-          llm_filled_fields: data.groups[i]?._llm_filled_fields || data.groups[i]?.llm_filled_fields || [],
-        }))
-        nextGroups.forEach((g, i) => {
-          if (g.llm_filled) aiFilledFieldsByGroup[i] = g.llm_filled_fields || []
-        })
-      }
-      const filledCount = Number(data.autofill_filled_count) || 0
-      const llmFilledCount = Number(data.autofill_llm_filled_count) || Object.keys(aiFilledFieldsByGroup).length
-      const toast = buildAutofillToast({
-        llmAutofillSkippedNoKey: Boolean(data.llm_autofill_skipped_no_key),
-        autofillErrors,
-        filledCount,
-        llmFilledCount,
+    }
+    const filledCount = Number(data.autofill_filled_count) || 0
+    const llmFilledCount = Number(data.autofill_llm_filled_count) || Object.keys(aiFilledFieldsByGroup).length
+    if (waiting) {
+      onProgress?.({
+        current: 0,
+        total,
+        waiting: true,
+        message: waitingMessage,
       })
-      return {
-        ok: true,
-        cancelled: false,
-        toast,
-        matchResult: {
-          ...matchResult,
-          groups: nextGroups,
-          autofill_attempted: true,
-          llm_autofill_skipped_no_key: Boolean(data.llm_autofill_skipped_no_key),
-          kyds_missing: Boolean(data.kyds_missing),
-          autofill_errors: autofillErrors,
-          autofill_filled_count: filledCount,
-          autofill_llm_filled_count: llmFilledCount,
-          ai_filled_fields_by_group: aiFilledFieldsByGroup,
-        },
-      }
-    } catch (e) {
-      if (signal?.aborted || e?.name === 'AbortError') {
-        return {
-          ok: false,
-          cancelled: true,
-          toast: buildAutofillToast({ cancelled: true, autofillErrors: [], filledCount: 0, llmFilledCount: 0 }),
-          matchResult: {
-            ...matchResult,
-            autofill_attempted: true,
-            autofill_errors: [{ group: 'all', error: 'Cancelled' }],
-          },
-        }
-      }
-      const detail = e?.message || 'Metadata autofill failed'
+    } else {
+      onProgress?.({
+        current: total,
+        total,
+        bulk: Boolean(isSelfHosted && groups.length > 1),
+        message: llmFilledCount > 0
+          ? `AI filled ${llmFilledCount} of ${groups.length} group${groups.length !== 1 ? 's' : ''}.`
+          : undefined,
+      })
+    }
+    const toast = buildAutofillToast({
+      llmAutofillSkippedNoKey: Boolean(data.llm_autofill_skipped_no_key),
+      autofillErrors: cancelledPartial
+        ? autofillErrors.filter((e) => !(e?.cancelled || String(e?.error || '').toLowerCase() === 'cancelled'))
+        : autofillErrors,
+      filledCount,
+      llmFilledCount,
+      waiting,
+      waitingMessage,
+      cancelled: cancelledPartial && llmFilledCount === 0,
+    })
+    return {
+      ok: !waiting && !cancelledPartial && autofillErrors.filter((e) => !e?.cancelled).length === 0,
+      cancelled: cancelledPartial && llmFilledCount === 0,
+      waiting,
+      toast: cancelledPartial && llmFilledCount > 0
+        ? `Auto-fill stopped early; AI filled ${llmFilledCount} group${llmFilledCount !== 1 ? 's' : ''}. Remaining groups need manual entry or Retry.`
+        : toast,
+      matchResult: {
+        ...matchResult,
+        groups: nextGroups,
+        autofill_attempted: !waiting,
+        llm_autofill_skipped_no_key: Boolean(data.llm_autofill_skipped_no_key),
+        kyds_missing: Boolean(data.kyds_missing),
+        autofill_errors: waiting
+          ? []
+          : autofillErrors.filter((e) => !(e?.cancelled || String(e?.error || '').toLowerCase() === 'cancelled')),
+        autofill_waiting: waiting,
+        autofill_waiting_message: waitingMessage,
+        autofill_filled_count: filledCount,
+        autofill_llm_filled_count: llmFilledCount,
+        ai_filled_fields_by_group: aiFilledFieldsByGroup,
+      },
+    }
+  } catch (e) {
+    if (signal?.aborted || e?.name === 'AbortError') {
       return {
         ok: false,
-        cancelled: false,
-        toast: `${detail} — fill metadata in manually below.`,
+        cancelled: true,
+        toast: buildAutofillToast({ cancelled: true, autofillErrors: [], filledCount: 0, llmFilledCount: 0 }),
         matchResult: {
           ...matchResult,
           autofill_attempted: true,
-          llm_autofill_skipped_no_key: false,
-          kyds_missing: false,
-          autofill_errors: [{ group: 'all', error: detail }],
+          autofill_errors: [{ group: 'all', error: 'Cancelled' }],
         },
       }
     }
-  }
-
-  // Self-hosted multi-group: one POST per group so UI can show progress / cancel.
-  let nextGroups = groups.map((g) => ({ ...g }))
-  const aiFilledFieldsByGroup = {}
-  const autofillErrors = []
-  let filledCount = 0
-  let llmFilledCount = 0
-  let skippedNoKey = false
-  let cancelled = false
-
-  for (let i = 0; i < groups.length; i += 1) {
-    if (signal?.aborted) {
-      cancelled = true
-      break
+    const detail = e?.message || 'Metadata autofill failed'
+    return {
+      ok: false,
+      cancelled: false,
+      toast: `${detail} — fill metadata in manually below.`,
+      matchResult: {
+        ...matchResult,
+        autofill_attempted: true,
+        llm_autofill_skipped_no_key: false,
+        kyds_missing: false,
+        autofill_errors: [{ group: 'all', error: detail }],
+      },
     }
-    const label = groups[i]?.file_name || groups[i]?.name || `Group ${i + 1}`
-    onProgress?.({ current: i + 1, total: groups.length, label })
-    try {
-      const data = await postFillGroupMetadata([groups[i]], {
-        withAuthHeaders,
-        withLlmKeyHeaders,
-        getMetadataStandard,
-        signal,
-      })
-      if (data.llm_autofill_skipped_no_key) skippedNoKey = true
-      const patches = Array.isArray(data.group_metadata) ? data.group_metadata : []
-      // Server indexes the single group as 0 — remap onto original i.
-      const remapped = patches.map((p) => ({ ...p, index: i }))
-      const applied = applyMetadataPatches(nextGroups, remapped)
-      nextGroups = applied.groups
-      Object.assign(aiFilledFieldsByGroup, applied.aiFilledFieldsByGroup)
-      filledCount += Number(data.autofill_filled_count) || (applied.aiFilledFieldsByGroup[i] ? 1 : 0)
-      if (applied.aiFilledFieldsByGroup[i]) llmFilledCount += 1
-      const errs = Array.isArray(data.autofill_errors) ? data.autofill_errors : []
-      for (const err of errs) {
-        autofillErrors.push({
-          ...err,
-          index: i,
-          group: err.group && err.group !== 'all' ? err.group : label,
-        })
-      }
-    } catch (e) {
-      if (signal?.aborted || e?.name === 'AbortError') {
-        cancelled = true
-        break
-      }
-      // Failed group must not abort the remaining ones.
-      autofillErrors.push({
-        index: i,
-        group: label,
-        error: e?.message || 'Metadata autofill failed',
-      })
-    }
-  }
-
-  const toast = buildAutofillToast({
-    llmAutofillSkippedNoKey: skippedNoKey,
-    autofillErrors,
-    filledCount,
-    llmFilledCount,
-    cancelled,
-  })
-  return {
-    ok: !cancelled && autofillErrors.length === 0,
-    cancelled,
-    toast,
-    matchResult: {
-      ...matchResult,
-      groups: nextGroups,
-      autofill_attempted: true,
-      llm_autofill_skipped_no_key: skippedNoKey,
-      kyds_missing: false,
-      autofill_errors: autofillErrors,
-      autofill_filled_count: filledCount,
-      autofill_llm_filled_count: llmFilledCount,
-      ai_filled_fields_by_group: aiFilledFieldsByGroup,
-    },
   }
 }

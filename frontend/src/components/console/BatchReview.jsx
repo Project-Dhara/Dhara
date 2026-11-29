@@ -11,7 +11,7 @@ import {
   getMetadataRequiredFields,
   getMetadataStandard,
 } from '../../lib/settingsConfig'
-import { fillGroupMetadataForMatchResult } from '../../lib/postPreview'
+import { fillGroupMetadataForMatchResult, warmMetadataLlm } from '../../lib/postPreview'
 import { onKydsChanged } from '../../lib/kydsEvents'
 import { useApp } from '../../context/AppContext'
 import MetadataSheetGrid, {
@@ -242,6 +242,19 @@ export default function BatchReview({
     autofillAbortRef.current?.abort()
   }, [])
 
+  // Optional warm-up while the steward reads the metadata screen (backend
+  // no-ops unless DHARA_METADATA_WARMUP=1).
+  useEffect(() => {
+    if (!isSelfHosted || !hasLlmKey || !groupsNeedAiFill) return undefined
+    const controller = new AbortController()
+    void warmMetadataLlm({
+      withAuthHeaders,
+      withLlmKeyHeaders,
+      signal: controller.signal,
+    })
+    return () => controller.abort()
+  }, [isSelfHosted, hasLlmKey, groupsNeedAiFill])
+
   const retryAutofill = useCallback(async ({ force = false } = {}) => {
     if (refilling || !hasLlmKey || !onMatchResultChange) return null
     if (!force && !groupsNeedAiFill) return null
@@ -262,7 +275,13 @@ export default function BatchReview({
       })
       onMatchResultChange(filled.matchResult)
       const llmCount = Number(filled.matchResult.autofill_llm_filled_count) || 0
-      if (filled.cancelled) {
+      if (filled.waiting || filled.matchResult?.autofill_waiting) {
+        setToast({
+          type: 'warn',
+          message: filled.toast || filled.matchResult?.autofill_waiting_message
+            || 'waiting for the current file to finish',
+        })
+      } else if (filled.cancelled) {
         setToast({ type: 'warn', message: filled.toast || 'Auto-fill cancelled.' })
       } else if (filled.matchResult.llm_autofill_skipped_no_key) {
         setToast({ type: 'warn', message: filled.toast || 'LLM key not configured — autofill did not run.' })
@@ -487,15 +506,32 @@ export default function BatchReview({
 
   const autofillStatus = (() => {
     if (refilling) {
-      const progressBody = autofillProgress?.total
-        ? `Auto-filling group ${autofillProgress.current} of ${autofillProgress.total}${
-          autofillProgress.label ? `: ${autofillProgress.label}` : ''
-        }…`
-        : 'Auto-filling metadata with your saved LLM key…'
+      if (autofillProgress?.waiting || autofillProgress?.message?.includes?.('waiting for the current file')) {
+        return {
+          tone: 'pending',
+          title: 'AI autofill waiting',
+          body: autofillProgress?.message || 'waiting for the current file to finish',
+        }
+      }
+      const progressBody = autofillProgress?.message
+        || (autofillProgress?.bulk && autofillProgress?.total
+          ? `Auto-filling ${autofillProgress.total} groups on the local model…`
+          : autofillProgress?.total
+            ? `Auto-filling group ${autofillProgress.current} of ${autofillProgress.total}${
+              autofillProgress.label ? `: ${autofillProgress.label}` : ''
+            }…`
+            : 'Auto-filling metadata with your saved LLM key…')
       return {
         tone: 'pending',
         title: 'AI autofill in progress',
         body: progressBody,
+      }
+    }
+    if (matchResult?.autofill_waiting) {
+      return {
+        tone: 'pending',
+        title: 'AI autofill waiting',
+        body: matchResult.autofill_waiting_message || 'waiting for the current file to finish',
       }
     }
     if (keyNotConfigured || matchResult.llm_autofill_skipped_no_key) {
@@ -911,9 +947,11 @@ export default function BatchReview({
                 }}
               >
                 {refilling
-                  ? (autofillProgress?.total
-                    ? `Auto-filling ${autofillProgress.current}/${autofillProgress.total}…`
-                    : 'Auto-filling…')
+                  ? (autofillProgress?.bulk && autofillProgress?.total
+                    ? `Auto-filling ${autofillProgress.total} groups…`
+                    : autofillProgress?.total
+                      ? `Auto-filling ${autofillProgress.current}/${autofillProgress.total}…`
+                      : 'Auto-filling…')
                   : 'Run AI autofill'}
               </Button>
               {refilling && (

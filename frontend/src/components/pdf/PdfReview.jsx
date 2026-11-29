@@ -224,8 +224,19 @@ export default function PdfReview({ jobId, filename, onDone }) {
     }
     const blob = await res.blob()
     const cd = res.headers.get('Content-Disposition') || ''
-    const match = /filename="?([^";]+)"?/i.exec(cd)
-    const name = match?.[1] || fallbackName
+    const star = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(cd)
+    let name = fallbackName
+    if (star?.[1]) {
+      try {
+        name = decodeURIComponent(star[1].trim())
+      } catch {
+        name = fallbackName
+      }
+    } else {
+      const match = /filename\s*=\s*"([^"]+)"/i.exec(cd)
+        || /filename\s*=\s*([^;]+)/i.exec(cd)
+      if (match?.[1]) name = match[1].trim().replace(/^["']|["']$/g, '')
+    }
     const objectUrl = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = objectUrl
@@ -359,30 +370,85 @@ export default function PdfReview({ jobId, filename, onDone }) {
 
   useEffect(() => {
     let cancelled = false
-    fetch(`/api/pdf/jobs/${jobId}/result`, withAuthHeaders())
-      .then(async (res) => {
-        if (!res.ok) {
-          let detail = ''
-          try {
-            const body = await res.json()
-            detail = body?.detail || ''
-          } catch { /* ignore */ }
-          if (res.status === 404) {
-            throw new Error(detail || 'This extraction job is no longer available (server restarted). Please upload the PDF again.')
-          }
-          if (res.status === 409) {
-            throw new Error(detail || 'Extraction is still running — wait for it to finish, then refresh.')
-          }
-          throw new Error(detail || 'Could not load results')
-        }
+    let waitTimer = null
+
+    const applyTables = (data) => {
+      if (cancelled || !data) return
+      setTables(Array.isArray(data?.tables) ? data.tables : [])
+      setError('')
+    }
+
+    const loadResult = async () => {
+      const res = await fetch(`/api/pdf/jobs/${jobId}/result`, withAuthHeaders())
+      if (res.ok) {
         return res.json()
-      })
-      .then((data) => {
+      }
+      let detail = ''
+      try {
+        const body = await res.json()
+        detail = body?.detail || ''
+      } catch { /* ignore */ }
+      if (res.status === 404) {
+        throw new Error(detail || 'This extraction job is no longer available (server restarted). Please upload the PDF again.')
+      }
+      if (res.status === 409) {
+        // Append / batch still running — wait for job done then retry.
+        const err = new Error(detail || 'Extraction is still running')
+        err.code = 409
+        throw err
+      }
+      throw new Error(detail || 'Could not load results')
+    }
+
+    const waitUntilDoneThenLoad = async () => {
+      const maxAttempts = 90
+      for (let i = 0; i < maxAttempts; i += 1) {
         if (cancelled) return
-        setTables(Array.isArray(data?.tables) ? data.tables : [])
+        const st = await fetch(`/api/pdf/jobs/${jobId}`, withAuthHeaders())
+        if (!st.ok) throw new Error('Lost track of this processing job')
+        const job = await st.json()
+        const status = String(job?.status || '')
+        if (status === 'done' || status === 'completed_with_errors') {
+          const files = Array.isArray(job?.batch_files) ? job.batch_files : []
+          const pending = files.some((f) => {
+            const s = String(f?.status || '').toLowerCase()
+            return s === 'queued' || s === 'running'
+          })
+          if (!pending) {
+            const data = await loadResult()
+            applyTables(data)
+            return
+          }
+        }
+        if (status === 'cancelled') {
+          throw new Error('This job was cancelled')
+        }
+        if (status === 'error' || status === 'failed') {
+          throw new Error(String(job?.message || job?.error || 'Processing failed'))
+        }
+        await new Promise((resolve) => {
+          waitTimer = setTimeout(resolve, 2000)
+        })
+      }
+      throw new Error('Extraction is still running — wait for it to finish, then refresh.')
+    }
+
+    loadResult()
+      .then(applyTables)
+      .catch((e) => {
+        if (cancelled) return
+        if (e?.code === 409) {
+          waitUntilDoneThenLoad().catch((err) => {
+            if (!cancelled) setError(err.message || 'Could not load results')
+          })
+          return
+        }
+        setError(e.message)
       })
-      .catch((e) => { if (!cancelled) setError(e.message) })
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+      if (waitTimer) clearTimeout(waitTimer)
+    }
   }, [jobId])
 
   // Sync when the full-page editor tab saves (BroadcastChannel + storage fallback).
@@ -411,19 +477,27 @@ export default function PdfReview({ jobId, filename, onDone }) {
         /* ignore */
       }
     }
-    const onFocus = () => {
-      // Re-fetch so this tab stays fresh if BroadcastChannel was blocked.
+    const refetchResult = () => {
+      // Re-fetch so this tab stays fresh after append / BroadcastChannel blocked.
       fetch(`/api/pdf/jobs/${jobId}/result`, withAuthHeaders())
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => { if (data?.tables) setTables(data.tables) })
         .catch(() => {})
     }
+    const onFocus = () => { refetchResult() }
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        refetchResult()
+      }
+    }
     window.addEventListener('storage', onStorage)
     window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisibility)
     return () => {
       bc?.close()
       window.removeEventListener('storage', onStorage)
       window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [jobId])
 

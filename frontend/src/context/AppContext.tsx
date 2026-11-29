@@ -25,6 +25,12 @@ import {
   hydrateAuthFromDesktop,
   type StoredUser,
 } from '../lib/auth'
+import {
+  applyWorkspaceOwnershipOnLogin,
+  clearUserWorkspaceBrowserState,
+  setWorkspaceUserEmail,
+} from '../lib/consoleSession'
+import { resetMineKyds } from '../lib/kydsFilled'
 
 type LoginData = {
   token: string
@@ -351,12 +357,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setSession(token, nextUser)
         setUser(nextUser)
         setLoggedIn(true)
+        // Same browser session — claim owner tag without wiping pipeline.
+        setWorkspaceUserEmail(nextUser.email)
 
         const status = await fetchLlmKeyStatus()
         if (!cancelled && status) {
           applyLlmStatus(status, setSettings, setKeySaved, setLlmCryptoError)
         }
       } catch {
+        // JWT only — leave workspace keys and owner tag for same-user re-login.
         clearSession()
         if (!cancelled) {
           setLoggedIn(false)
@@ -431,6 +440,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       dept: data.dept || '',
       role: normalizeRole(data.role),
     }
+    applyWorkspaceOwnershipOnLogin(data.email)
     setSession(data.token, nextUser)
     setUser(nextUser)
     setLoggedIn(true)
@@ -445,6 +455,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }
 
   const signOut = () => {
+    clearUserWorkspaceBrowserState()
+    void resetMineKyds()
     clearSession()
     clearLegacyLlmKeyStorage()
     setLlmProvider('')

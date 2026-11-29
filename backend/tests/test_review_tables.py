@@ -117,6 +117,51 @@ def test_merge_persisted_honors_deleted_table_ids():
     assert merged[0]["source_type"] == "pdf"
 
 
+def test_merge_persisted_appends_new_result_tables_after_append():
+    """Tables from newly appended files must appear alongside Continue rows."""
+    job = {
+        "job_id": "j1",
+        "filename": "2 files",
+        "source_type": "batch",
+        "deleted_table_ids": ["gone"],
+    }
+    persisted = [
+        {"table_id": "old-1", "title": "First file table", "page": 1},
+        {"table_id": "gone", "title": "Deleted", "page": 2},
+    ]
+    result_tables = [
+        {
+            "table_id": "old-1",
+            "title": "First file table",
+            "source_type": "excel",
+            "source_filename": "a.xlsx",
+            "sheet": "S1",
+        },
+        {
+            "table_id": "new-2",
+            "title": "Second file table",
+            "source_type": "excel",
+            "source_filename": "b.xlsx",
+            "sheet": "Sheet1",
+        },
+        {
+            "table_id": "gone",
+            "title": "Should stay deleted",
+            "source_type": "excel",
+            "source_filename": "a.xlsx",
+        },
+    ]
+    merged = merge_persisted_with_result_provenance(
+        persisted, job, result_tables=result_tables
+    )
+    ids = [t["table_id"] for t in merged]
+    assert ids == ["old-1", "new-2"]
+    by_id = {t["table_id"]: t for t in merged}
+    assert by_id["old-1"]["source_filename"] == "a.xlsx"
+    assert by_id["new-2"]["source_filename"] == "b.xlsx"
+    assert by_id["new-2"]["source_location"] == "Sheet Sheet1"
+
+
 def test_provenance_from_table_keeps_excel_fields():
     prov = provenance_from_table(
         {

@@ -17,7 +17,11 @@ from typing import Any, Optional
 import psycopg2.extras
 
 from app.services.classification.classifications import _normalize_classification_values
-from app.services.ingestion.wizard.table_export import safe_download_stem, table_to_excel_bytes
+from app.services.ingestion.wizard.table_export import (
+    safe_zip_download_stem,
+    safe_zip_entry_stem,
+    table_to_excel_bytes,
+)
 
 # Catalogue fields written to the Metadata sheet (label, db column).
 _METADATA_SHEET_FIELDS: tuple[tuple[str, str], ...] = (
@@ -112,7 +116,11 @@ def _norm_key(value: Any) -> str:
 
 
 def _lookup_maps(classifications: dict) -> dict[str, dict[str, tuple[str, str]]]:
-    """column_name → {normalized_value → (code, definition)}."""
+    """column_name → {normalized_value → (code, definition)}.
+
+    Only dimensions with at least one non-empty code or definition are
+    returned — seed-only / unfilled lists do not get Code/Definition columns.
+    """
     out: dict[str, dict[str, tuple[str, str]]] = {}
     if not isinstance(classifications, dict):
         return out
@@ -128,12 +136,14 @@ def _lookup_maps(classifications: dict) -> dict[str, dict[str, tuple[str, str]]]
                 str(entry.get("code") or "").strip(),
                 str(entry.get("definition") or "").strip(),
             )
-        if mapping:
+        if mapping and any(code or definition for code, definition in mapping.values()):
             out[str(name)] = mapping
     return out
 
 
-# Mirror frontend/src/lib/classifyColumns.js occupation / LGD heuristics.
+# Mirror frontend/src/lib/classifyColumns.js occupation / LGD *name* heuristics.
+# Do not treat bare "Agency" as LGD here — Suggest LGD in the UI is value-aware;
+# export still uses classic geo headers only for the "LGD codes" column title.
 _OCCUPATION_ID_TOKENS = frozenset({"id", "code", "number", "no", "num", "key"})
 _LGD_ID_TOKENS = frozenset({"id", "code", "number", "no", "num", "key"})
 _LGD_NAME_RE = re.compile(
@@ -311,8 +321,68 @@ def append_code_definition_columns(
     return new_columns, new_rows
 
 
-def _columns_and_rows_from_dataset(conn, dataset_id: str) -> tuple[list[str], list[dict]]:
-    """Rebuild column order + dict rows from published dataset_rows."""
+def _leaf_names_from_schema_columns(columns: list) -> list[str]:
+    names: list[str] = []
+    for i, col in enumerate(columns or []):
+        if isinstance(col, str):
+            names.append(col or f"column_{i + 1}")
+        elif isinstance(col, dict):
+            names.append(str(col.get("name") or f"column_{i + 1}"))
+        else:
+            names.append(f"column_{i + 1}")
+    return names
+
+
+def _schema_column_objects(schema: Any) -> list[dict]:
+    """Normalize columns_schema JSON into ordered column dicts with header_path."""
+    parsed = _parse_json(schema, {})
+    if isinstance(parsed, list):
+        cols = parsed
+        raw_header_rows = None
+    elif isinstance(parsed, dict):
+        cols = parsed.get("columns") or []
+        raw_header_rows = parsed.get("raw_header_rows")
+    else:
+        return []
+    out: list[dict] = []
+    for i, col in enumerate(cols):
+        if isinstance(col, str):
+            name = col or f"column_{i + 1}"
+            out.append({"name": name, "header_path": [name], "header_group": None})
+            continue
+        if not isinstance(col, dict):
+            name = f"column_{i + 1}"
+            out.append({"name": name, "header_path": [name], "header_group": None})
+            continue
+        name = str(col.get("name") or f"column_{i + 1}")
+        path = col.get("header_path")
+        if isinstance(path, (list, tuple)) and path:
+            header_path = [str(p).strip() for p in path if str(p).strip()] or [name]
+        else:
+            header_path = [name]
+        group = col.get("header_group")
+        out.append({
+            "name": name,
+            "header_path": header_path,
+            "header_group": str(group).strip() if group else None,
+        })
+    # Prefer stored header_path; if paths are leaf-only but raw_header_rows exist,
+    # rebuild paths (same as publish-time build_columns_schema).
+    if raw_header_rows and out:
+        from app.services.ingestion.wizard.table_export import _paths_from_raw_header_rows
+
+        names = _leaf_names_from_schema_columns(out)
+        from_raw = _paths_from_raw_header_rows(raw_header_rows, names)
+        if from_raw is not None:
+            for i, path in enumerate(from_raw):
+                if i < len(out):
+                    out[i]["header_path"] = path
+                    if len(path) >= 2 and not out[i].get("header_group"):
+                        out[i]["header_group"] = path[0]
+    return out
+
+
+def _rows_from_dataset(conn, dataset_id: str) -> list[dict]:
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("""
             SELECT row_data
@@ -322,19 +392,178 @@ def _columns_and_rows_from_dataset(conn, dataset_id: str) -> tuple[list[str], li
         """, (dataset_id,))
         raw_rows = [r["row_data"] for r in cur.fetchall()]
 
-    columns: list[str] = []
-    seen: set[str] = set()
     rows: list[dict] = []
     for raw in raw_rows:
         data = _parse_json(raw, {})
         if not isinstance(data, dict):
             data = {"value": data}
+        rows.append(data)
+    return rows
+
+
+def _columns_from_row_key_walk(rows: list[dict]) -> list[str]:
+    """Legacy fallback when columns_schema was never persisted."""
+    columns: list[str] = []
+    seen: set[str] = set()
+    for data in rows:
         for k in data.keys():
             if k not in seen:
                 seen.add(k)
                 columns.append(str(k))
-        rows.append(data)
-    return columns, rows
+    return columns
+
+
+def _try_read_source_excel_bytes(source_excel: Optional[str]) -> Optional[bytes]:
+    """Best-effort load of publish-time source_excel for legacy downloads."""
+    url = (source_excel or "").strip()
+    if not url:
+        return None
+    try:
+        from urllib.parse import unquote, urlparse
+        from pathlib import Path
+
+        if url.startswith("file://"):
+            parsed = urlparse(url)
+            path = Path(unquote(parsed.path))
+            # Windows: file:///C:/... → path may start with /
+            if path.as_posix().startswith("/") and len(path.parts) > 1 and path.parts[0] == "/":
+                # Keep as-is on POSIX; on Windows Path(" /C:/...") needs strip
+                if len(str(path)) > 2 and str(path)[2] == ":":
+                    path = Path(str(path)[1:])
+            if path.is_file():
+                return path.read_bytes()
+        if url.startswith("gs://"):
+            from google.cloud import storage as gcs
+
+            # gs://bucket/key
+            rest = url[5:]
+            bucket_name, _, key = rest.partition("/")
+            if not bucket_name or not key:
+                return None
+            client = gcs.Client()
+            return client.bucket(bucket_name).blob(key).download_as_bytes()
+        # Relative object key under local store
+        if not url.startswith("http"):
+            from app.storage.local import LocalFileStore
+
+            path = LocalFileStore().resolve_path(url)
+            if path.is_file():
+                return path.read_bytes()
+    except Exception:
+        return None
+    return None
+
+
+def _table_from_source_excel_bytes(
+    xlsx_bytes: bytes,
+    *,
+    title: str,
+    table_id: str,
+    dataset_id: str,
+) -> Optional[dict]:
+    """Rebuild a Preview-like table dict from a published source workbook."""
+    try:
+        import openpyxl
+        from io import BytesIO
+
+        wb = openpyxl.load_workbook(BytesIO(xlsx_bytes), data_only=True)
+        ws = wb.active
+        if ws.max_row is None or ws.max_column is None or ws.max_column < 1:
+            return None
+        # Treat first row as flat headers when we cannot recover merges easily;
+        # prefer using columns_schema when available. This path is legacy only.
+        headers = []
+        for c in range(1, ws.max_column + 1):
+            val = ws.cell(1, c).value
+            headers.append(str(val).strip() if val is not None else f"column_{c}")
+        rows: list[dict] = []
+        for r in range(2, (ws.max_row or 1) + 1):
+            row = {}
+            empty = True
+            for c, name in enumerate(headers, start=1):
+                v = ws.cell(r, c).value
+                if v is not None and str(v).strip() != "":
+                    empty = False
+                row[name] = v
+            if not empty:
+                rows.append(row)
+        return {
+            "title": title,
+            "table_id": table_id,
+            "id": dataset_id,
+            "columns": [{"name": h, "header_path": [h]} for h in headers],
+            "rows": rows,
+        }
+    except Exception:
+        return None
+
+
+def _dataset_export_table(conn, ds: dict) -> dict:
+    """Build the Preview-faithful table dict for one published dataset.
+
+    Prefer ``columns_schema`` (ordered + header_path). Fall back to source_excel
+    then JSONB key-walk for older publishes.
+    """
+    dataset_id = str(ds["dataset_id"])
+    title = ds.get("title") or dataset_id
+    table_id = ds.get("table_id") or dataset_id
+    rows = _rows_from_dataset(conn, dataset_id)
+
+    schema_cols = _schema_column_objects(ds.get("columns_schema"))
+    if schema_cols:
+        leaf_names = _leaf_names_from_schema_columns(schema_cols)
+        # Ensure every leaf appears even if some rows omit keys
+        return {
+            "title": title,
+            "table_id": table_id,
+            "id": dataset_id,
+            "columns": schema_cols,
+            "rows": rows,
+            "_leaf_names": leaf_names,
+        }
+
+    xlsx = _try_read_source_excel_bytes(ds.get("source_excel"))
+    if xlsx:
+        rebuilt = _table_from_source_excel_bytes(
+            xlsx, title=title, table_id=table_id, dataset_id=dataset_id,
+        )
+        if rebuilt and rebuilt.get("columns"):
+            rebuilt["_leaf_names"] = _leaf_names_from_schema_columns(rebuilt["columns"])
+            if not rebuilt.get("rows") and rows:
+                rebuilt["rows"] = rows
+            return rebuilt
+
+    leaf_names = _columns_from_row_key_walk(rows)
+    return {
+        "title": title,
+        "table_id": table_id,
+        "id": dataset_id,
+        "columns": [{"name": n, "header_path": [n]} for n in leaf_names],
+        "rows": rows,
+        "_leaf_names": leaf_names,
+    }
+
+
+def _columns_and_rows_from_dataset(conn, dataset_id: str) -> tuple[list[str], list[dict]]:
+    """Legacy helper: leaf names + rows (tests / callers that need flat names)."""
+    rows = _rows_from_dataset(conn, dataset_id)
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "SELECT columns_schema, source_excel, title, table_id FROM datasets WHERE dataset_id = %s",
+            (dataset_id,),
+        )
+        ds = cur.fetchone() or {}
+    table = _dataset_export_table(
+        conn,
+        {
+            "dataset_id": dataset_id,
+            "columns_schema": ds.get("columns_schema"),
+            "source_excel": ds.get("source_excel"),
+            "title": ds.get("title"),
+            "table_id": ds.get("table_id"),
+        },
+    )
+    return list(table.get("_leaf_names") or _leaf_names_from_schema_columns(table.get("columns") or [])), rows
 
 
 def _merge_classifications(primary: dict, fallback: dict) -> dict:
@@ -366,7 +595,8 @@ def _load_group_and_datasets(conn, metadata_id: str) -> Optional[tuple[dict, lis
             return None
         group = dict(group)
         cur.execute("""
-            SELECT dataset_id, title, table_id, classifications
+            SELECT dataset_id, title, table_id, classifications,
+                   columns_schema, source_excel
             FROM datasets
             WHERE metadata_id = %s
             ORDER BY title ASC NULLS LAST, dataset_id ASC
@@ -388,7 +618,8 @@ def _load_group_and_datasets(conn, metadata_id: str) -> Optional[tuple[dict, lis
         ]
         if missing:
             cur.execute("""
-                SELECT dataset_id, title, table_id, classifications
+                SELECT dataset_id, title, table_id, classifications,
+                       columns_schema, source_excel
                 FROM datasets
                 WHERE dataset_id = ANY(%s)
                 ORDER BY title ASC NULLS LAST, dataset_id ASC
@@ -428,24 +659,38 @@ def _write_group_tables_to_zip(
     prefix = path_prefix or ""
 
     for ds in datasets:
-        columns, rows = _columns_and_rows_from_dataset(conn, ds["dataset_id"])
+        base = _dataset_export_table(conn, ds)
+        leaf_names = list(
+            base.pop("_leaf_names", None)
+            or _leaf_names_from_schema_columns(base.get("columns") or [])
+        )
+        rows = list(base.get("rows") or [])
         ds_cls = _parse_json(ds.get("classifications"), {})
         if not isinstance(ds_cls, dict):
             ds_cls = {}
         classifications = _merge_classifications(ds_cls, group_cls)
-        columns, rows = append_code_definition_columns(columns, rows, classifications)
+        new_leaf_names, rows = append_code_definition_columns(
+            leaf_names, rows, classifications,
+        )
+        # Keep base column objects (with header_path) for multi-level headers;
+        # append enrichment as single-level columns on the right.
+        export_columns = list(base.get("columns") or [])
+        for name in new_leaf_names[len(leaf_names):]:
+            export_columns.append({"name": name, "header_path": [name]})
         table = {
-            "title": ds.get("title") or ds["dataset_id"],
-            "table_id": ds.get("table_id") or ds["dataset_id"],
+            "title": base.get("title") or ds["dataset_id"],
+            "table_id": base.get("table_id") or ds["dataset_id"],
             "id": ds["dataset_id"],
-            "columns": columns,
+            "columns": export_columns,
             "rows": rows,
+            # Do not pass raw_header_rows once enrichment columns exist —
+            # header_path on column objects drives merges for the full width.
         }
-        stem = safe_download_stem(table, fallback=ds["dataset_id"])
+        stem = safe_zip_entry_stem(table, fallback=ds["dataset_id"])
         name = stem
         n = 2
         while f"{prefix}{name}.xlsx".lower() in used_names:
-            name = f"{stem[:70]}_{n}"
+            name = f"{stem[:36]}_{n}"
             n += 1
         arc = f"{prefix}{name}.xlsx"
         used_names.add(arc.lower())
@@ -490,14 +735,14 @@ def build_groups_download_zip(conn, metadata_ids: list[str]) -> Optional[tuple[b
         for mid, group, datasets in loaded:
             prefix = ""
             if nest:
-                gstem = safe_download_stem(
-                    {"title": (group.get("title") or mid).strip() or mid},
-                    fallback=mid,
+                gstem = safe_zip_download_stem(
+                    (group.get("title") or mid).strip() or mid,
+                    mid,
                 )
                 folder = gstem
                 n = 2
                 while folder.lower() in used_prefixes:
-                    folder = f"{gstem[:70]}_{n}"
+                    folder = f"{gstem[:36]}_{n}"
                     n += 1
                 used_prefixes.add(folder.lower())
                 prefix = f"{folder}/"
@@ -507,7 +752,7 @@ def build_groups_download_zip(conn, metadata_ids: list[str]) -> Optional[tuple[b
 
     first_mid, first_group, _ = loaded[0]
     title = (first_group.get("title") or first_mid).strip() or first_mid
-    zip_stem = safe_download_stem({"title": title}, fallback=first_mid)
+    zip_stem = safe_zip_download_stem(title, first_mid)
     suffix = "_all_tables.zip" if nest else "_tables.zip"
     return buf.getvalue(), f"{zip_stem}{suffix}"
 

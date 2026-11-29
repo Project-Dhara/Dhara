@@ -2,6 +2,7 @@ import concurrent.futures
 import io
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -63,6 +64,12 @@ def clear_format_level_cache() -> None:
     """Test helper — wipe the module-level format cache."""
     with _FORMAT_CACHE_LOCK:
         _FORMAT_CACHE.clear()
+
+
+def ollama_keep_alive() -> Optional[str]:
+    """DHARA_OLLAMA_KEEP_ALIVE — e.g. ``30m``. Empty/unset → no extra_body (current behavior)."""
+    raw = (os.environ.get("DHARA_OLLAMA_KEEP_ALIVE") or "").strip()
+    return raw or None
 
 
 class LlmDeadlineExceeded(RuntimeError):
@@ -270,6 +277,8 @@ class TableExtractor:
             self.client = make_openai_client(api_key, base_url=self.base_url)
         else:
             self.client = anthropic.Anthropic(api_key=api_key)
+        # Last OpenAI-compatible completion telemetry (Stage 4 timing logs).
+        self._last_complete_stats: Dict[str, Any] = {}
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -873,16 +882,23 @@ class TableExtractor:
             and isinstance(response_format, dict)
             and response_format.get("type") == "json_schema"
         )
+        format_cache_hit = False
         if wants_schema:
             cached = get_cached_format_level(self.base_url, chat_model)
+            format_cache_hit = cached in _FORMAT_LEVELS
             start_level = cached if cached in _FORMAT_LEVELS else "json_schema"
             levels = list(_FORMAT_LEVELS[_FORMAT_LEVELS.index(start_level):])
         elif response_format:
             levels = ["custom"]
+            start_level = "custom"
         else:
             levels = ["none"]
+            start_level = "none"
 
+        keep_alive = ollama_keep_alive() if self._self_hosted else None
         last_err: Optional[BaseException] = None
+        format_step_down = False
+        t_req = time.monotonic()
         for level in levels:
             timeout = self._require_call_budget(deadline_monotonic)
             client = self._openai_client_for_timeout(timeout)
@@ -900,6 +916,8 @@ class TableExtractor:
                 kwargs["response_format"] = fmt
             if temperature is not None:
                 kwargs["temperature"] = temperature
+            if keep_alive:
+                kwargs["extra_body"] = {"keep_alive": keep_alive}
 
             try:
                 resp = _call_with_retry(lambda k=kwargs, c=client: c.chat.completions.create(**k))
@@ -914,6 +932,7 @@ class TableExtractor:
                         e,
                     )
                     last_err = e
+                    format_step_down = True
                     continue
                 raise
 
@@ -923,15 +942,45 @@ class TableExtractor:
 
             content = (resp.choices[0].message.content or "").strip()
             finish = getattr(resp.choices[0], "finish_reason", None)
+            truncation_retry = False
+            usage_prompt = None
+            usage_completion = None
+            usage = getattr(resp, "usage", None)
+            if usage is not None:
+                usage_prompt = getattr(usage, "prompt_tokens", None)
+                usage_completion = getattr(usage, "completion_tokens", None)
             if finish == "length":
                 # One truncation retry with doubled tokens, only if deadline allows.
                 try:
                     timeout2 = self._require_call_budget(deadline_monotonic)
                 except LlmDeadlineExceeded:
+                    self._record_complete_stats(
+                        format_level=level,
+                        format_cache_hit=format_cache_hit,
+                        format_step_down=format_step_down,
+                        truncation_retry=False,
+                        start_level=start_level,
+                        elapsed_sec=time.monotonic() - t_req,
+                        prompt_tokens=usage_prompt,
+                        completion_tokens=usage_completion,
+                        max_tokens=max_tokens,
+                    )
                     return content
                 bigger = min(max_tokens * 2, 4000)
                 if bigger <= max_tokens:
+                    self._record_complete_stats(
+                        format_level=level,
+                        format_cache_hit=format_cache_hit,
+                        format_step_down=format_step_down,
+                        truncation_retry=False,
+                        start_level=start_level,
+                        elapsed_sec=time.monotonic() - t_req,
+                        prompt_tokens=usage_prompt,
+                        completion_tokens=usage_completion,
+                        max_tokens=max_tokens,
+                    )
                     return content
+                truncation_retry = True
                 client2 = self._openai_client_for_timeout(timeout2)
                 kwargs2 = dict(kwargs)
                 kwargs2["max_tokens"] = bigger
@@ -940,17 +989,60 @@ class TableExtractor:
                         lambda k=kwargs2, c=client2: c.chat.completions.create(**k)
                     )
                     content = (resp2.choices[0].message.content or "").strip()
+                    usage2 = getattr(resp2, "usage", None)
+                    if usage2 is not None:
+                        usage_prompt = getattr(usage2, "prompt_tokens", None)
+                        usage_completion = getattr(usage2, "completion_tokens", None)
                 except Exception as e:
                     kind = classify_llm_api_error(e)
                     if kind == "context":
                         raise LlmContextLengthExceeded(CONTEXT_LENGTH_USER_MESSAGE) from e
                     # Keep first (truncated) content for the tolerant parser.
                     _log.warning("Truncation retry failed; returning first reply: %s", e)
+            self._record_complete_stats(
+                format_level=level,
+                format_cache_hit=format_cache_hit,
+                format_step_down=format_step_down,
+                truncation_retry=truncation_retry,
+                start_level=start_level,
+                elapsed_sec=time.monotonic() - t_req,
+                prompt_tokens=usage_prompt,
+                completion_tokens=usage_completion,
+                max_tokens=max_tokens,
+            )
             return content
 
         if last_err is not None:
             raise last_err
         raise RuntimeError("LLM completion failed with no response")
+
+    def _record_complete_stats(
+        self,
+        *,
+        format_level: str,
+        format_cache_hit: bool,
+        format_step_down: bool,
+        truncation_retry: bool,
+        start_level: str,
+        elapsed_sec: float,
+        prompt_tokens: Any,
+        completion_tokens: Any,
+        max_tokens: int,
+    ) -> None:
+        """Store per-call timing/format stats for Stage 4 measurement logs."""
+        self._last_complete_stats = {
+            "format_level": format_level,
+            "format_cache_hit": bool(format_cache_hit),
+            "format_step_down": bool(format_step_down),
+            "truncation_retry": bool(truncation_retry),
+            "start_level": start_level,
+            "elapsed_sec": round(float(elapsed_sec), 3),
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "max_tokens": max_tokens,
+            # Non-streaming completions have no TTFB; callers may leave this None.
+            "ttfb_sec": None,
+        }
 
     # ─────────────────────────────────────────────────────────────────────────
     # STRATEGY A — Direct LLM (single prompt → single response)

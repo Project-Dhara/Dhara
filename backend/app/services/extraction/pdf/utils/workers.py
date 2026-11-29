@@ -65,6 +65,7 @@ def _candidates_from_pymupdf_table(
 ) -> List[Dict[str, Any]]:
     """Build one candidate per physical table; split glued multi-TABLE grids."""
     from app.services.extraction.pdf.utils.header_utils import dataframe_from_extracted_rows, split_extracted_rows_on_table_markers
+    from app.services.extraction.pdf.utils.caption import _is_descriptive_in_grid_title
     from app.services.extraction.pdf.utils.grid_repair import (
         extract_needs_cell_clip,
         extract_pymupdf_table_rows,
@@ -100,10 +101,22 @@ def _candidates_from_pymupdf_table(
         if looks_like_stacked_schema_blocks(only_rows):
             segments = split_stacked_schema_blocks(only_rows)
     out: List[Dict[str, Any]] = []
+    inherited_marriage_report: Optional[str] = None
     for seg_rows, start, end in segments:
-        df = dataframe_from_extracted_rows(seg_rows)
+        df = dataframe_from_extracted_rows(
+            seg_rows,
+            inherited_marriage_report=inherited_marriage_report,
+        )
         if df is None or getattr(df, "empty", True):
             continue
+        # Carry Act-wise report title into later district-only stacked blocks.
+        cap = str(getattr(df, "attrs", {}).get("dhara_table_caption") or "").strip()
+        if cap:
+            parts = [p.strip() for p in cap.split(" — ") if p.strip()]
+            for part in parts:
+                if _is_descriptive_in_grid_title(part):
+                    inherited_marriage_report = part
+                    break
         bbox = _bbox_for_row_slice(tab, start, end, fallback)
         is_chart, reason = looks_like_chart_candidate(
             df, page=page, bbox=bbox, page_text=page_text,

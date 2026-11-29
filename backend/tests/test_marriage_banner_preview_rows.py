@@ -94,6 +94,25 @@ def test_west_block_keeps_date_and_district_in_header_path():
     assert "West" in title
 
 
+def test_west_block_inherits_report_title_when_banners_lack_it():
+    """Stacked district segments often only have date + West — carry report."""
+    rows = [
+        ["From  01.10.2026       TO     31.10.2026", None, None, None],
+        ["West", None, None, None],
+        _header(),
+        ["1", "Anand Marriage Act", "6", "5"],
+        ["", "Total", "6", "5"],
+    ]
+    df = dataframe_from_extracted_rows(
+        rows,
+        inherited_marriage_report="Act Wise Marriage Registration Report",
+    )
+    title = str(df.attrs.get("dhara_table_caption") or "")
+    assert "Act Wise Marriage Registration Report" in title
+    assert "West" in title
+    assert "—" in title
+
+
 def test_unrelated_caption_banner_not_reinjected():
     """Ordinary tables keep today's Preview: leading caption stays out of body."""
     rows = [

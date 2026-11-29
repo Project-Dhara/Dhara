@@ -182,6 +182,15 @@ function fileStageHint(f: BatchFile): string | null {
   return null
 }
 
+/** True while any batch child is still extracting (append / multi-file). */
+function batchFilesStillRunning(batchFiles: BatchFile[] | undefined): boolean {
+  if (!Array.isArray(batchFiles) || batchFiles.length === 0) return false
+  return batchFiles.some((f) => {
+    const s = String(f?.status || '').toLowerCase()
+    return s === 'queued' || s === 'running'
+  })
+}
+
 function ProcessingBody() {
   const searchParams = useSearchParams()
   const jobId = String(searchParams.get('jobId') || '')
@@ -208,6 +217,10 @@ function ProcessingBody() {
         if (data.stage === 'validate') sawValidateRef.current = true
         setJob(data)
         if (data.status === 'done' || data.status === 'completed_with_errors') {
+          // Append / batch: parent can report done while new files are still queued.
+          if (batchFilesStillRunning(data.batch_files)) {
+            return
+          }
           if (pollRef.current) clearInterval(pollRef.current)
           if (Number(data.table_count) === 0) {
             setNoTables(true)

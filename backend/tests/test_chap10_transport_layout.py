@@ -6,9 +6,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from app.services.classification.classifications import _classifications_from_table_data
 from app.services.ingestion.layout_table_extractor import (
     Config,
     extract_file,
+    extract_grid,
     load_excel_grids,
     segment_sheet,
 )
@@ -160,3 +162,54 @@ def test_chap10_sheet_10_2b_keeps_workshop_depots_and_wraps():
     assert "Depots" in right_blob or "डिपों" in right_blob
     # serial 10 / 11 present on right panel
     assert "10" in right_blob and "11" in right_blob
+
+
+def test_chap10_sheet_10_4_keeps_agency_with_year_gutter():
+    """Table10.4 year-continuation across an empty gutter must not drop Agency.
+
+    Real .xls exports often leave a blank gutter between 2018–2021 and 2022–2025;
+    side-by-side split would put Agency only on a footnote-titled right fragment.
+    """
+    assert FIXTURE.is_file()
+    cfg = Config()
+    grids = {name: g for name, g, _ in load_excel_grids(FIXTURE, cfg)}
+    sheet = next(n for n in grids if "10.4" in n.replace(" ", ""))
+    grid = grids[sheet]
+    # Simulate the .xls empty gutter that triggers _col_parts to split.
+    gutter = 6
+    assert 0 < gutter < grid.n_cols - 1
+    for r in range(grid.n_rows):
+        grid.val[r][gutter] = None
+    # Drop merges that would still bridge the gutter in mask().
+    grid.merges = [
+        m for m in grid.merges
+        if not (m[1] <= gutter <= m[3])
+    ]
+    grid.merge_at = {}
+    for m in grid.merges:
+        r0, c0, r1, c1 = m
+        for r in range(r0, r1 + 1):
+            for c in range(c0, c1 + 1):
+                grid.merge_at[(r, c)] = m
+
+    blocks = segment_sheet(grid, cfg)
+    data_blocks = [b for b in blocks if b.an.data_start is not None]
+    assert len(data_blocks) == 1, [(b.r0, b.r1, b.c0, b.c1) for b in blocks]
+    assert data_blocks[0].c0 <= 1
+    assert data_blocks[0].c1 >= 11
+
+    tables = extract_grid(grid, source=str(FIXTURE), sheet=sheet, cfg=cfg)
+    assert len(tables) == 1
+    cols = [c for c in tables[0].df.columns if not str(c).startswith("_")]
+    assert "Agency" in cols
+    assert "2018" in cols and "2025" in cols
+    title = tables[0].title or ""
+    assert "10.4" in title or "Roads" in title or "सड़क" in title or "सड़कें" in title
+
+    rows = [{c: row[c] for c in cols} for _, row in tables[0].df.iterrows()]
+    cls = _classifications_from_table_data([{"columns": cols, "rows": rows}])
+    assert "Agency" in cls
+    agency_vals = {str(e.get("value") or "") for e in cls["Agency"]}
+    assert "E.D.M.C" in agency_vals or "E.D.M.C." in agency_vals
+    assert "M.C.D." in agency_vals
+    assert "N.D.M.C" in agency_vals or "N.D.M.C." in agency_vals

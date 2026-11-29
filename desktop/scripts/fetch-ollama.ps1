@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   Downloads a pinned Windows Ollama CLI zip into resources/win-x64/ollama.
 
@@ -81,7 +81,7 @@ if ($Force -or -not $ready) {
   Get-Download -Url $url -Dest $zip -Sha256 $OllamaSha256
 
   $extract = Join-Path $Work 'ollama-extract'
-  Write-Host 'Extracting Ollama…'
+  Write-Host 'Extracting Ollama...'
   Expand-Zip -Zip $zip -Dest $extract
 
   $exe = Find-OllamaExe -Root $extract

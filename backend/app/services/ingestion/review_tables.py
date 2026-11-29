@@ -229,6 +229,7 @@ def merge_persisted_with_result_provenance(
     default_type = infer_job_source_type(job)
     default_name = job.get("filename")
     out: List[Dict[str, Any]] = []
+    seen: set[str] = set()
     for raw in persisted or []:
         if not isinstance(raw, dict):
             continue
@@ -251,6 +252,26 @@ def merge_persisted_with_result_provenance(
         if loc:
             row["source_location"] = loc
         out.append(row)
+        if tid:
+            seen.add(tid)
+    # Append newly extracted tables (e.g. after "Upload additional") that were
+    # never persisted via Continue — otherwise Preview only shows the first file.
+    for tid, src in by_id.items():
+        if not tid or tid in deleted or tid in seen:
+            continue
+        row = dict(src)
+        st = str(row.get("source_type") or "").strip().lower()
+        if st in ("", "batch"):
+            row["source_type"] = default_type
+        if not row.get("source_filename") and default_name:
+            row["source_filename"] = default_name
+        if not row.get("source_file") and row.get("source_filename"):
+            row["source_file"] = row["source_filename"]
+        loc = source_location_label(row)
+        if loc:
+            row["source_location"] = loc
+        out.append(row)
+        seen.add(tid)
     return out
 
 

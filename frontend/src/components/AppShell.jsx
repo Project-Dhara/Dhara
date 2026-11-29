@@ -5,7 +5,9 @@
 // Served from public/ (root-relative path) rather than imported as a module
 // -- Next's bundler wraps imported image modules in a {src,width,height}
 // object for next/image, which would break a plain <img src=...>.
+import { useCallback, useEffect, useState } from 'react'
 import { LayoutDashboard, Library, Settings, TerminalSquare } from 'lucide-react'
+import GemmaTermsDialog from './GemmaTermsDialog'
 
 // variant="light" is for dark backgrounds (the Auth screen's dark panel):
 // dhara-logo-light.png is the same wordmark PNG (same font, same icon
@@ -64,6 +66,25 @@ export default function AppShell({ screen, user, onNavigate, onSignOut, children
     .slice(0, 2)
     .toUpperCase()
 
+  const [gemmaStatus, setGemmaStatus] = useState(null)
+  const [gemmaDialogOpen, setGemmaDialogOpen] = useState(false)
+
+  const refreshGemmaStatus = useCallback(async () => {
+    if (typeof window === 'undefined' || !window.dharaDesktop?.gemma?.termsStatus) return
+    try {
+      const s = await window.dharaDesktop.gemma.termsStatus()
+      setGemmaStatus(s || null)
+      setGemmaDialogOpen(Boolean(s?.needsAcceptance && s?.embeddingsBundled))
+    } catch {
+      setGemmaStatus(null)
+      setGemmaDialogOpen(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshGemmaStatus()
+  }, [refreshGemmaStatus])
+
   return (
     <div className="flex h-screen w-full bg-outer-bg">
       <nav className="flex w-[220px] flex-none flex-col border-r border-line/80 bg-surface py-6">
@@ -107,6 +128,19 @@ export default function AppShell({ screen, user, onNavigate, onSignOut, children
       </nav>
 
       <div className="flex min-w-0 flex-1 flex-col">
+        {gemmaStatus?.declined && !gemmaStatus?.accepted ? (
+          <div className="border-b border-[#f3c98b] bg-[#fffaf1] px-9 py-2.5 text-[13px] text-[#8a5a12]">
+            Gemma terms declined — NCO uses keyword-only matching. Accept anytime in{' '}
+            <button
+              type="button"
+              className="font-semibold underline-offset-2 hover:underline"
+              onClick={() => onNavigate('settings')}
+            >
+              Settings → Licenses
+            </button>
+            .
+          </div>
+        ) : null}
         {/* Padding lives on an inner wrapper (not the scrollport) so position:sticky
             children can stick flush to the top with no padding gap above them.
             has-[.cat-screen]: Catalogue.jsx manages its own internal scroll. */}
@@ -119,6 +153,20 @@ export default function AppShell({ screen, user, onNavigate, onSignOut, children
           </div>
         </div>
       </div>
+
+      <GemmaTermsDialog
+        open={gemmaDialogOpen}
+        status={gemmaStatus}
+        allowDecline
+        onAccepted={() => {
+          setGemmaDialogOpen(false)
+          void refreshGemmaStatus()
+        }}
+        onDeclined={() => {
+          setGemmaDialogOpen(false)
+          void refreshGemmaStatus()
+        }}
+      />
     </div>
   )
 }

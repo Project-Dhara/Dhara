@@ -27,6 +27,7 @@ from app.services.ingestion.table_ids import (
     looks_like_uuid,
     normalize_dataset_id_config,
 )
+from app.services.ingestion.wizard.table_export import build_columns_schema
 
 logger = logging.getLogger(__name__)
 
@@ -440,6 +441,7 @@ def push_to_catalogue(
             )
         )
         age_column_keys = enriched.get("age_column_keys") or {}
+        columns_schema = build_columns_schema(table)
 
         session.execute(
             text(
@@ -449,13 +451,15 @@ def push_to_catalogue(
                     title, short_description, long_description,
                     category, geography, frequency, time_period,
                     data_source, units, classifications, concepts, age_column_keys,
-                    source_excel, original_excel, user_email, organisation_id
+                    columns_schema, source_excel, original_excel, user_email,
+                    organisation_id
                 ) VALUES (
                     :dataset_id, :unique_dataset_id, :table_id, :metadata_id,
                     :title, :short_description, :long_description,
                     :category, :geography, :frequency, :time_period,
                     :data_source, :units, CAST(:classifications AS jsonb),
                     :concepts, CAST(:age_column_keys AS jsonb),
+                    CAST(:columns_schema AS jsonb),
                     :source_excel, :original_excel, :user_email,
                     CAST(:organisation_id AS uuid)
                 )
@@ -475,6 +479,7 @@ def push_to_catalogue(
                     classifications = EXCLUDED.classifications,
                     concepts = EXCLUDED.concepts,
                     age_column_keys = EXCLUDED.age_column_keys,
+                    columns_schema = EXCLUDED.columns_schema,
                     source_excel = EXCLUDED.source_excel,
                     original_excel = EXCLUDED.original_excel,
                     user_email = EXCLUDED.user_email,
@@ -502,6 +507,7 @@ def push_to_catalogue(
                 "classifications": json.dumps(classifications),
                 "concepts": STANDARD_CONCEPTS,
                 "age_column_keys": json.dumps(age_column_keys),
+                "columns_schema": json.dumps(columns_schema),
                 "source_excel": table.get("source_excel_url"),
                 "original_excel": table.get("original_excel_url"),
                 "user_email": user_email,

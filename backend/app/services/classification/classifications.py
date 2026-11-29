@@ -772,6 +772,55 @@ def update_metadata_group_classification_column(
     return True
 
 
+def remove_metadata_group_classification_columns(conn, metadata_id, column_names):
+    """Drop skipped / unused classification dimensions from group + linked datasets.
+
+    Catalogue download only appends Code/Definition for dimensions that remain
+    in stored classifications with filled codes or definitions.
+    Returns True when the metadata group exists (idempotent if already absent).
+    """
+    names = [str(n).strip() for n in (column_names or []) if str(n).strip()]
+    if not names:
+        return False
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT classifications FROM metadata_groups WHERE metadata_id = %s FOR UPDATE",
+            (metadata_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return False
+        classifications = dict(row[0] or {})
+        changed_group = False
+        for name in names:
+            if name in classifications:
+                classifications.pop(name, None)
+                changed_group = True
+        if changed_group:
+            cur.execute(
+                "UPDATE metadata_groups SET classifications = %s WHERE metadata_id = %s",
+                (json.dumps(classifications), metadata_id),
+            )
+        cur.execute(
+            "SELECT dataset_id, classifications FROM datasets WHERE metadata_id = %s FOR UPDATE",
+            (metadata_id,),
+        )
+        for dataset_id, ds_cls in cur.fetchall():
+            ds_cls = dict(ds_cls or {})
+            changed = False
+            for name in names:
+                if name in ds_cls:
+                    ds_cls.pop(name, None)
+                    changed = True
+            if changed:
+                cur.execute(
+                    "UPDATE datasets SET classifications = %s WHERE dataset_id = %s",
+                    (json.dumps(ds_cls), dataset_id),
+                )
+    conn.commit()
+    return True
+
+
 def _merge_classifications(enriched_data: list) -> dict:
     """Merge classifications across all enriched tables, deduplicating values per dimension."""
     merged: dict = {}

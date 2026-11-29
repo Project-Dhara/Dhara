@@ -643,34 +643,91 @@ def prepare_kyds_for_llm(kyds: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def shrink_facts_for_compact_llm(facts: Dict[str, Any], *, max_columns: int = 30, max_sample_rows: int = 5) -> Dict[str, Any]:
-    """Cap columns and sample rows so small-model prompts fit Ollama's default context."""
+def prepare_kyds_for_compact_llm(kyds: Dict[str, Any]) -> Dict[str, Any]:
+    """Minimal KYDS for CPU compact prose fills (department / name / short notes)."""
+    kyds = kyds or {}
+    notes = str(kyds.get("notes") or "").strip()
+    if len(notes) > 120:
+        notes = notes[:119].rstrip() + "…"
+    return {
+        "dataset_name": kyds.get("datasetName"),
+        "department": kyds.get("department"),
+        "notes": notes or None,
+    }
+
+
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_COMPACT_CELL_MAX_LEN = 72
+_COMPACT_MAX_TABLES_PER_SHEET = 3
+
+
+def _slim_compact_cell(value: Any, *, max_len: int = _COMPACT_CELL_MAX_LEN) -> Any:
+    """Shorten bilingual / dump-y sample cells for compact prompts."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return text
+    # Prefer the Latin/digit side when Devanagari and Latin are joined.
+    if _DEVANAGARI_RE.search(text) and re.search(r"[A-Za-z0-9]", text):
+        for sep in (" - ", " / ", " | ", "\n", "\t"):
+            if sep not in text:
+                continue
+            parts = [p.strip() for p in text.split(sep) if p.strip()]
+            if len(parts) < 2:
+                continue
+            non_dev = [p for p in parts if not _DEVANAGARI_RE.search(p)]
+            chosen = non_dev if non_dev else parts
+            text = min(chosen, key=len)
+            break
+    if len(text) > max_len:
+        return text[: max_len - 1].rstrip() + "…"
+    return text
+
+
+def shrink_facts_for_compact_llm(
+    facts: Dict[str, Any],
+    *,
+    max_columns: int = 15,
+    max_sample_rows: int = 2,
+    max_tables_per_sheet: int = _COMPACT_MAX_TABLES_PER_SHEET,
+) -> Dict[str, Any]:
+    """Cap columns/rows/tables and slim bilingual cells for small-model prompts."""
     facts = facts or {}
     sheets_out: List[Dict[str, Any]] = []
     for sheet in facts.get("sheets") or []:
         if not isinstance(sheet, dict):
             continue
         tables_out: List[Dict[str, Any]] = []
-        for tbl in sheet.get("tables") or []:
+        raw_tables = list(sheet.get("tables") or [])[:max_tables_per_sheet]
+        for tbl in raw_tables:
             if not isinstance(tbl, dict):
                 continue
-            cols = list(tbl.get("column_names") or [])[:max_columns]
+            cols = [str(c) for c in list(tbl.get("column_names") or [])[:max_columns]]
             samples = list(tbl.get("sample_rows") or [])[:max_sample_rows]
             slim_samples: List[Any] = []
             for row in samples:
                 if isinstance(row, dict) and cols:
-                    slim_samples.append({c: row.get(c) for c in cols})
+                    slim_samples.append({c: _slim_compact_cell(row.get(c)) for c in cols})
+                elif isinstance(row, dict):
+                    slim_samples.append({
+                        str(k): _slim_compact_cell(v)
+                        for k, v in list(row.items())[:max_columns]
+                    })
                 else:
-                    slim_samples.append(row)
+                    slim_samples.append(_slim_compact_cell(row))
+            title = tbl.get("title_context") or tbl.get("table_name")
+            if isinstance(title, str) and len(title) > 160:
+                title = title[:159].rstrip() + "…"
+            # Omit periods: compact path must not autofill time_period, and the
+            # periods dict/list nudges tiny models toward JSON garbage.
             tables_out.append({
-                "title_context": tbl.get("title_context") or tbl.get("table_name"),
-                "table_name": tbl.get("table_name"),
+                "title_context": title,
                 "column_names": cols,
                 "sample_rows": slim_samples,
                 "row_count": tbl.get("row_count"),
-                "periods": tbl.get("periods"),
-                "geography": tbl.get("geography"),
-                "units": tbl.get("units"),
+                "geography": _slim_compact_cell(tbl.get("geography"), max_len=100),
+                "units": _slim_compact_cell(tbl.get("units"), max_len=40),
             })
         sheets_out.append({
             "sheet_name": sheet.get("sheet_name"),
@@ -692,6 +749,7 @@ heuristic_structure = _heuristic_structure
 __all__ = [
     "extract_excel_facts",
     "extract_facts_from_tables",
+    "prepare_kyds_for_compact_llm",
     "prepare_kyds_for_llm",
     "shrink_facts_for_compact_llm",
     "looks_like_data_row",

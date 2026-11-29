@@ -386,6 +386,10 @@ async def fill_group_metadata(
             except Exception:
                 raise HTTPException(400, f"Invalid base64 for dataset file {filename}")
 
+    import threading
+
+    cancel_event = threading.Event()
+
     def _run():
         # Deep-ish copy so we don't mutate the request body unexpectedly if
         # the same object is reused; groups contain nested table dicts.
@@ -393,18 +397,51 @@ async def fill_group_metadata(
         with session_scope() as session:
             kyds_responses = kyds_repo.get_latest_responses(session, user_email)
         skipped, errors = _fill_empty_group_metadata(
-            filled, dataset_payloads, kyds_responses, extractor, standard=standard,
+            filled,
+            dataset_payloads,
+            kyds_responses,
+            extractor,
+            standard=standard,
+            cancel_check=cancel_event.is_set,
         )
         return filled, skipped, bool(kyds_responses), errors
 
+    async def _watch_disconnect():
+        # Cooperative cancel: asyncio.to_thread cannot kill the LLM mid-call,
+        # but we stop starting further groups once the client disconnects.
+        try:
+            while not cancel_event.is_set():
+                if await request.is_disconnected():
+                    cancel_event.set()
+                    return
+                await asyncio.sleep(0.4)
+        except Exception:
+            cancel_event.set()
+
+    watcher = asyncio.create_task(_watch_disconnect())
     try:
         filled_groups, skipped_no_key, has_kyds, autofill_errors = await asyncio.to_thread(_run)
     except ValueError as e:
         raise HTTPException(400, str(e))
     except Exception as e:
         raise HTTPException(500, f"Metadata fill error: {e}")
+    finally:
+        cancel_event.set()
+        watcher.cancel()
+        try:
+            await watcher
+        except asyncio.CancelledError:
+            pass
 
     fill_fields = SDG_METADATA_FIELDS if use_sdg else METADATA_FIELDS
+
+    waiting = any(
+        isinstance(err, dict) and (err.get("waiting") or err.get("code") == "waiting_for_file")
+        for err in (autofill_errors or [])
+    )
+    waiting_message = (
+        "waiting for the current file to finish" if waiting else None
+    )
 
     # Return a lightweight patch — not the full groups with embedded table
     # rows — so a single failed LLM call can't blow up the response and the
@@ -458,6 +495,74 @@ async def fill_group_metadata(
         "autofill_failed_count": len(autofill_errors),
         "autofill_filled_count": sum(1 for item in group_metadata if item["filled"]),
         "autofill_llm_filled_count": sum(1 for item in group_metadata if item["llm_filled"]),
+        "autofill_waiting": waiting,
+        "autofill_waiting_message": waiting_message,
     }
 
+
+@router.post("/api/catalogue/warm-llm")
+async def warm_llm(
+    request: Request,
+    user_email: str = Depends(require_user_email),
+    db: Session = Depends(get_db),
+):
+    """Optional 1-token ping so a self-hosted model loads while the steward reads.
+
+    No-op unless ``DHARA_METADATA_WARMUP`` is on. Skips when a PDF/NCO job is
+    running or available RAM looks tight. Does not change autofill outputs.
+    """
+    import time
+
+    from app.services.classification.nco_match_jobs import read_worker_status
+    from app.services.llm_prompts import _available_ram_mb
+    from app.services.metadata.metadata_fill import (
+        _WARMUP_MIN_AVAILABLE_RAM_MB,
+        _env_flag_on,
+        mark_metadata_warmed,
+        recently_warmed,
+    )
+
+    if not _env_flag_on("DHARA_METADATA_WARMUP"):
+        return {"ok": True, "warmed": False, "skipped": "disabled"}
+
+    if recently_warmed():
+        return {"ok": True, "warmed": False, "skipped": "recently_warmed"}
+
+    status = read_worker_status()
+    state = str(status.get("state") or "")
+    if status.get("fresh") and (state.startswith("busy:pdf") or state.startswith("busy:nco")):
+        return {
+            "ok": True,
+            "warmed": False,
+            "skipped": "busy",
+            "message": "waiting for the current file to finish",
+        }
+
+    avail = _available_ram_mb()
+    if avail is not None and avail < _WARMUP_MIN_AVAILABLE_RAM_MB:
+        return {
+            "ok": True,
+            "warmed": False,
+            "skipped": "low_ram",
+            "available_ram_mb": avail,
+        }
+
+    extractor = _extractor_for(request, user_email, db=db)
+    if extractor.skip_llm or not getattr(extractor, "_self_hosted", False):
+        return {"ok": True, "warmed": False, "skipped": "not_self_hosted"}
+
+    def _ping():
+        extractor._complete(
+            "ping",
+            1,
+            temperature=0.0,
+            deadline_monotonic=time.monotonic() + 60.0,
+        )
+
+    try:
+        await asyncio.to_thread(_ping)
+    except Exception as e:
+        return {"ok": False, "warmed": False, "error": str(e).strip() or e.__class__.__name__}
+    mark_metadata_warmed()
+    return {"ok": True, "warmed": True, "available_ram_mb": avail}
 

@@ -49,7 +49,11 @@ from app.workers.extraction_jobs import (
     cancel_extraction_job,
     job_extraction_complete,
 )
-from app.services.ingestion.wizard.table_export import safe_download_stem, table_to_excel_bytes
+from app.services.ingestion.wizard.table_export import (
+    content_disposition_attachment,
+    safe_download_stem,
+    table_to_excel_bytes,
+)
 
 router = APIRouter(tags=["PDF"])
 
@@ -497,10 +501,17 @@ async def pdf_download_table(job_id: str, table_id: str, user_email: str = Depen
     xlsx = table_to_excel_bytes(table)
     stem = safe_download_stem(table, fallback=f"table_{table_id}")
     filename = f"{stem}.xlsx"
+    display = str(table.get("title") or filename).strip() or filename
+    if not display.lower().endswith(".xlsx"):
+        display = f"{display}.xlsx"
     return Response(
         content=xlsx,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": content_disposition_attachment(
+                filename, display_filename=display,
+            ),
+        },
     )
 
 
@@ -540,7 +551,9 @@ async def pdf_download_tables_zip(job_id: str, user_email: str = Depends(require
     return Response(
         content=payload,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": content_disposition_attachment(filename),
+        },
     )
 
 
@@ -575,7 +588,9 @@ async def pdf_download_tables_zip_selected(
     return Response(
         content=payload,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": content_disposition_attachment(filename),
+        },
     )
 
 

@@ -120,8 +120,83 @@ def _steward_match(search_result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
+def _under_delhi(rec: Dict[str, Any]) -> bool:
+    parts = rec.get("hierarchy_parts") or {}
+    if str(parts.get("state") or "").strip().casefold() == "delhi":
+        return True
+    hier = str(rec.get("hierarchy") or "").casefold()
+    return "delhi(state)" in hier or hier.startswith("delhi")
+
+
+def _steward_from_candidate(
+    candidate: Dict[str, Any],
+    *,
+    kind: Optional[str],
+) -> Dict[str, Any]:
+    """Build a non-ambiguous steward match from one preferred candidate."""
+    code = candidate.get("lgd_code") or candidate.get("code")
+    title = candidate.get("name_english") or candidate.get("title")
+    entity_type = candidate.get("entity_type")
+    auto_fill = kind in _AUTO_FILL_KINDS and bool(code)
+    return {
+        "code": code,
+        "title": title,
+        "level": entity_type,
+        "entity_type": entity_type,
+        "lgd_code": code,
+        "name_english": title,
+        "aliases": candidate.get("aliases") or [],
+        "hierarchy": candidate.get("hierarchy"),
+        "hierarchy_parts": candidate.get("hierarchy_parts"),
+        "kind": kind,
+        "path": candidate.get("path") or [],
+        "confidence": "high" if auto_fill else "medium",
+        "auto_fill": auto_fill,
+        "needs_manual_review": not auto_fill,
+        "ambiguous": False,
+        "candidate_count": 1,
+        "candidates": [candidate],
+        "source": "lgd",
+        "alternates": [],
+    }
+
+
+def _prefer_delhi_district(packed: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """If search hits include a unique Delhi district, prefer it over MCs/etc."""
+    steward = _steward_match(packed)
+    if not steward:
+        return None
+    kind = packed.get("kind")
+    candidates = steward.get("candidates") or []
+    delhi_districts = [
+        c for c in candidates
+        if c.get("entity_type") == "district" and _under_delhi(c)
+    ]
+    if len(delhi_districts) == 1:
+        return _steward_from_candidate(delhi_districts[0], kind=kind)
+    if (
+        steward.get("entity_type") == "district"
+        and _under_delhi(steward)
+        and not steward.get("ambiguous")
+    ):
+        return steward
+    return None
+
+
 def match_lgd_values(values: List[Any]) -> Dict[str, Dict[str, Any]]:
-    """Return ``{ input_value: steward_match }`` using explorer search per value."""
+    """Return ``{ input_value: steward_match }`` using explorer search per value.
+
+    Short Delhi area labels (East, West, North East, …) first try the raw
+    token so district ``North`` wins over ``North Delhi Municipal Corporation``
+    (which ``North Delhi`` expansion would hit). Expanded ``{name} Delhi``
+    remains the fallback when no Delhi district matches the raw label.
+    Results are still keyed by the original input.
+    """
+    from app.services.classification.title_places import (
+        expand_delhi_area_query,
+        is_delhi_area_short_form,
+    )
+
     directory = get_lgd_directory()
     out: Dict[str, Dict[str, Any]] = {}
     seen: set[str] = set()
@@ -130,8 +205,21 @@ def match_lgd_values(values: List[Any]) -> Dict[str, Dict[str, Any]]:
         if not value or value in seen:
             continue
         seen.add(value)
-        packed = directory.search(value)
+
+        if is_delhi_area_short_form(value):
+            packed_raw = directory.search(value)
+            district = _prefer_delhi_district(packed_raw)
+            if district:
+                out[value] = district
+                continue
+
+        query = expand_delhi_area_query(value)
+        packed = directory.search(query)
         steward = _steward_match(packed)
+        # Fallback: if expanded query missed, try the original token.
+        if not steward and query != value:
+            packed = directory.search(value)
+            steward = _steward_match(packed)
         if steward:
             out[value] = steward
     return out

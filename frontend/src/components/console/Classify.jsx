@@ -8,7 +8,7 @@ import { withAuthHeaders } from '../../lib/auth'
 import { withLlmKeyHeaders } from '../../lib/llmKey'
 import { useApp } from '../../context/AppContext'
 import {
-  isLgdColumn,
+  columnOffersLgdSuggest,
   isOccupationColumn,
   rowMapped,
   cloneCodeRows,
@@ -37,6 +37,9 @@ import HarmonisePanel from './classify/HarmonisePanel'
 //
 // Pure column-collapsing/aliasing helpers live in ../lib/classifyColumns.js.
 
+/** Synthetic Classify chip for place names found in table titles (marriage stacks). */
+const TITLE_PLACES_COLUMN = 'District'
+
 function ConfirmDialog({ title, body, onCancel, onContinue, continueLabel = 'Continue anyway' }) {
   if (typeof document === 'undefined') return null
   return createPortal(
@@ -52,6 +55,28 @@ function ConfirmDialog({ title, body, onCancel, onContinue, continueLabel = 'Con
     </div>,
     document.body,
   )
+}
+
+/** Harmonise club is covered by classification-page column skip. */
+function clubSkippedByClassify(club, skippedSet) {
+  if (!skippedSet || skippedSet.size === 0 || !club) return false
+  if (skippedSet.has(club.sourceName) || skippedSet.has(club.name)) return true
+  const members = club.members || []
+  if (!members.length) return false
+  return members.every((m) => skippedSet.has(m.name) || skippedSet.has(m.sourceName))
+}
+
+/** Mark harmonise clubs covered by classification skip; clear skip for clubs no longer covered. */
+function mergeClassifySkipsIntoRuleState(prevRule, clubs, skippedSet, { clearUncovered = false } = {}) {
+  const next = { ...prevRule }
+  for (const club of clubs || []) {
+    if (clubSkippedByClassify(club, skippedSet)) {
+      next[club.id] = 'skip'
+    } else if (clearUncovered && next[club.id] === 'skip') {
+      delete next[club.id]
+    }
+  }
+  return next
 }
 
 export default function Classify({
@@ -80,6 +105,14 @@ export default function Classify({
   const [aliasVerified, setAliasVerified] = useState({})
   const [harmRows, setHarmRows] = useState({})
   const [harmDirty, setHarmDirty] = useState({})
+  /** Column names skipped for code/definition assignment on the classification page. */
+  const [skippedColumns, setSkippedColumns] = useState(() => new Set())
+  /** Place names mined from published table titles (e.g. Report — West). */
+  const [titlePlaceNames, setTitlePlaceNames] = useState([])
+  const [titlePlacesMetaId, setTitlePlacesMetaId] = useState(null)
+  const [titlePlacesDismissed, setTitlePlacesDismissed] = useState(false)
+  const [titlePlacesLgdLoading, setTitlePlacesLgdLoading] = useState(false)
+  const [titlePlacesLgdError, setTitlePlacesLgdError] = useState('')
   const [ncoMatchesByCol, setNcoMatchesByCol] = useState({})
   const [ncoLoading, setNcoLoading] = useState(false)
   const [ncoError, setNcoError] = useState('')
@@ -249,13 +282,34 @@ export default function Classify({
           }
           return res.json()
         })
-        .then((data) => (data.columns || []).map((c) => ({ ...c, _metadataId: id })))
+        .then((data) => ({
+          columns: (data.columns || []).map((c) => ({ ...c, _metadataId: id })),
+          places: Array.isArray(data.title_place_names) ? data.title_place_names : [],
+          metadataId: id,
+        }))
         .catch((e) => {
           // One bad group should not blank the whole Classify step when others work.
           console.warn('classifications load failed for', id, e)
-          return []
+          return { columns: [], places: [], metadataId: id }
         })
-    )).then((perGroup) => perGroup.flat())
+    )).then((perGroup) => {
+      const columns = perGroup.flatMap((g) => g.columns || [])
+      const places = []
+      const seen = new Set()
+      for (const g of perGroup) {
+        for (const p of g.places || []) {
+          const key = String(p || '').trim().toLowerCase()
+          if (!key || seen.has(key)) continue
+          seen.add(key)
+          places.push(String(p).trim())
+        }
+      }
+      const primaryMeta = perGroup.find((g) => (g.places || []).length)?.metadataId
+        || perGroup[0]?.metadataId
+        || ids[0]
+        || null
+      return { columns, places, primaryMeta }
+    })
 
     const loadRecent = () =>
       fetch('/api/catalogue/classifications/recent', withAuthHeaders())
@@ -266,11 +320,18 @@ export default function Classify({
           }
           return res.json()
         })
-        .then((data) => data.columns || [])
+        .then((data) => ({ columns: data.columns || [], places: [], primaryMeta: null }))
 
-    const apply = (raw) => {
+    const apply = (payload) => {
       if (cancelled) return
+      const raw = Array.isArray(payload) ? payload : (payload?.columns || [])
+      const places = Array.isArray(payload) ? [] : (payload?.places || [])
+      const primaryMeta = Array.isArray(payload) ? null : (payload?.primaryMeta || null)
       const columns = collapseEquivalentColumns(raw)
+      setTitlePlaceNames(places)
+      setTitlePlacesMetaId(primaryMeta)
+      setTitlePlacesDismissed(false)
+      setTitlePlacesLgdError('')
       const serverCodes = Object.fromEntries(columns.map((c) => [c.name, cloneCodeRows(c.codes)]))
       let nextSelected = columns[0]?.name ?? null
       let nextCodes = serverCodes
@@ -280,6 +341,7 @@ export default function Classify({
       let nextHarmDirty = {}
       let nextRule = {}
       let nextOpenRule = null
+      let nextSkipped = []
       const nextHarm = {}
       clubHarmoniseEntries(columns).forEach((club) => {
         nextHarm[club.id] = cloneCodeRows(serverCodes[club.sourceName] || club.column?.codes)
@@ -298,6 +360,7 @@ export default function Classify({
           aliasVerified: nextAlias,
           ruleState: nextRule,
           openRule: nextOpenRule,
+          skippedColumns: nextSkipped,
         }, draft, ids)
         if (over) {
           nextSelected = over.selectedCol
@@ -309,10 +372,17 @@ export default function Classify({
           nextAlias = over.aliasVerified
           nextRule = over.ruleState
           nextOpenRule = over.openRule
+          nextSkipped = over.skippedColumns || []
         }
       } else if (draft) {
         clearClassifyDraft()
       }
+
+      const skippedSet = new Set(nextSkipped)
+      // Carry classification skips into harmonise ruleState so clubs show as Skipped.
+      clubHarmoniseEntries(columns).forEach((club) => {
+        if (clubSkippedByClassify(club, skippedSet)) nextRule[club.id] = 'skip'
+      })
 
       setClassifiedColumns(columns)
       setColumnCodes(nextCodes)
@@ -325,6 +395,7 @@ export default function Classify({
       setAliasVerified(nextAlias)
       setRuleState(nextRule)
       setOpenRule(nextOpenRule)
+      setSkippedColumns(skippedSet)
       setClassifyHydrated(true)
     }
 
@@ -356,10 +427,11 @@ export default function Classify({
       aliasVerified,
       ruleState,
       openRule,
+      skippedColumns: [...skippedColumns],
     }
   }, [
     metadataIds, selectedCol, columnCodes, ncoMatchesByCol, lgdMatchesByCol,
-    harmRows, harmDirty, aliasVerified, ruleState, openRule,
+    harmRows, harmDirty, aliasVerified, ruleState, openRule, skippedColumns,
   ])
 
   const flushClassifyDraft = () => {
@@ -377,6 +449,7 @@ export default function Classify({
   }, [
     classifyHydrated, loading, metadataIds, selectedCol, columnCodes,
     ncoMatchesByCol, lgdMatchesByCol, harmRows, harmDirty, aliasVerified, ruleState, openRule,
+    skippedColumns,
   ])
 
   useEffect(() => {
@@ -659,6 +732,7 @@ export default function Classify({
 
   const fillDefinitionsWithAi = ({ allowOccupation = false } = {}) => {
     if (!activeColumn) return
+    if (skippedColumns.has(activeColumn.name)) return
     if (!allowOccupation && isOccupationColumn(selectedCol)) return
     if (!hasLlmKey) {
       setFillAiError('LLM key not configured — add your API key in Settings to fill definitions with AI.')
@@ -694,11 +768,14 @@ export default function Classify({
       setFillAiError('LLM key not configured — add your API key in Settings to fill definitions with AI.')
       return
     }
-    const columns = classifiedColumns.map((col) => ({
-      name: col.name,
-      metadata_id: col._metadataId || col.aliases?.[0]?._metadataId || null,
-      values: valuesNeedingDefinitions(col.name),
-    })).filter((c) => c.values.length)
+    const columns = classifiedColumns
+      .filter((col) => !skippedColumns.has(col.name))
+      .map((col) => ({
+        name: col.name,
+        metadata_id: col._metadataId || col.aliases?.[0]?._metadataId || null,
+        values: valuesNeedingDefinitions(col.name),
+      }))
+      .filter((c) => c.values.length)
     if (!columns.length) {
       setFillAiError('All definitions are already filled.')
       return
@@ -730,12 +807,16 @@ export default function Classify({
   }
 
   const columnMapped = (name) => {
+    if (skippedColumns.has(name)) return true
     const rows = columnCodes[name] || []
     return rows.length > 0 && rows.every(rowMapped)
   }
-  const harmoniseClubs = clubHarmoniseEntries(classifiedColumns)
+  // Clubs skipped on the classification page are omitted from Harmonisation entirely.
+  const harmoniseClubs = clubHarmoniseEntries(classifiedColumns).filter(
+    (club) => !clubSkippedByClassify(club, skippedColumns),
+  )
   const clubReady = (club) => {
-    if (ruleState[club.id] === 'skip') return true
+    if (ruleState[club.id] === 'skip' || clubSkippedByClassify(club, skippedColumns)) return true
     if (!aliasVerified[club.id]) return false
     const rows = harmRows[club.id] || columnCodes[club.sourceName] || []
     return rows.length > 0 && rows.every(rowMapped)
@@ -744,7 +825,7 @@ export default function Classify({
     && classifiedColumns.every((c) => columnMapped(c.name))
     && harmoniseClubs.every(clubReady)
 
-  // Classification page is complete when every column has code + definition.
+  // Classification page is complete when every non-skipped column has code + definition.
   const classificationComplete = !loading && !loadError
     && classifiedColumns.length > 0
     && classifiedColumns.every((c) => columnMapped(c.name))
@@ -762,6 +843,7 @@ export default function Classify({
     let incompleteColumns = 0
     const columnDetails = []
     for (const col of classifiedColumns) {
+      if (skippedColumns.has(col.name)) continue
       const rows = columnCodes[col.name] || []
       const gaps = []
       rows.forEach((row, index) => {
@@ -802,11 +884,90 @@ export default function Classify({
   const incompleteColumnNames = useMemo(() => new Set(
     classifiedColumns
       .filter((c) => {
+        if (skippedColumns.has(c.name)) return false
         const rows = columnCodes[c.name] || []
         return rows.length === 0 || rows.some((row) => !rowMapped(row))
       })
       .map((c) => c.name),
-  ), [classifiedColumns, columnCodes])
+  ), [classifiedColumns, columnCodes, skippedColumns])
+
+  /** Drop skipped dimensions from stored classifications so catalogue download
+   * does not append empty Code/Definition columns for them. */
+  const stripClassificationColumns = (columnNames) => {
+    const names = [...new Set((columnNames || []).map((n) => String(n || '').trim()).filter(Boolean))]
+    if (!names.length) return Promise.resolve()
+    const byMeta = {}
+    for (const col of classifiedColumns) {
+      if (!names.includes(col.name)) continue
+      const mid = col._metadataId || col.aliases?.[0]?._metadataId
+      if (!mid || String(mid).startsWith('pending-')) continue
+      if (!byMeta[mid]) byMeta[mid] = []
+      if (!byMeta[mid].includes(col.name)) byMeta[mid].push(col.name)
+      for (const a of col.aliases || []) {
+        const an = a.name || a.sourceName
+        if (an && !byMeta[mid].includes(an)) byMeta[mid].push(an)
+      }
+    }
+    // Also strip by explicit name when column meta is missing (harmonise-only).
+    for (const name of names) {
+      for (const col of classifiedColumns) {
+        if (col.name !== name) continue
+        const mid = col._metadataId || col.aliases?.[0]?._metadataId
+        if (!mid || String(mid).startsWith('pending-')) continue
+        if (!byMeta[mid]) byMeta[mid] = []
+        if (!byMeta[mid].includes(name)) byMeta[mid].push(name)
+      }
+    }
+    const entries = Object.entries(byMeta)
+    if (!entries.length) return Promise.resolve()
+    return Promise.all(entries.map(([ownerId, cols]) =>
+      fetch(`/api/catalogue/metadata-groups/${ownerId}/classifications`, withAuthHeaders({
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          column_name: cols[0],
+          column_names: cols,
+          remove: true,
+        }),
+      })).then(async (res) => {
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ detail: 'Could not remove classification' }))
+          throw new Error(typeof err.detail === 'string' ? err.detail : 'Could not remove classification')
+        }
+      })
+    )).catch(() => { /* leave local skip state; download gate still skips empty fills */ })
+  }
+
+  const applySkippedColumns = (names) => {
+    const nextSet = new Set((names || []).map((n) => String(n || '').trim()).filter(Boolean))
+    const clubs = clubHarmoniseEntries(classifiedColumns)
+    setSkippedColumns(nextSet)
+    setRuleState((prev) => mergeClassifySkipsIntoRuleState(prev, clubs, nextSet, { clearUncovered: true }))
+    // Newly skipped names only (avoid re-stripping on every dialog confirm).
+    const added = [...nextSet].filter((n) => !skippedColumns.has(n))
+    if (added.length) stripClassificationColumns(added)
+  }
+
+  const unskipColumn = (name) => {
+    if (!name || !skippedColumns.has(name)) return
+    const nextSet = new Set(skippedColumns)
+    nextSet.delete(name)
+    const clubs = clubHarmoniseEntries(classifiedColumns)
+    setSkippedColumns(nextSet)
+    setRuleState((prev) => {
+      const next = { ...prev }
+      for (const club of clubs) {
+        if (clubSkippedByClassify(club, nextSet)) {
+          next[club.id] = 'skip'
+          continue
+        }
+        if (club.sourceName === name || club.name === name) {
+          delete next[club.id]
+        }
+      }
+      return next
+    })
+  }
 
   useEffect(() => {
     if (highlightIncomplete && incompleteColumnNames.size === 0) {
@@ -820,6 +981,17 @@ export default function Classify({
     setPublishError('')
     setPublishConfirm(null)
     try {
+      const toStrip = new Set(skippedColumns)
+      for (const club of harmoniseClubs) {
+        if (ruleState[club.id] !== 'skip' && !clubSkippedByClassify(club, skippedColumns)) continue
+        if (club.sourceName) toStrip.add(club.sourceName)
+        if (club.name) toStrip.add(club.name)
+        for (const m of club.members || []) {
+          if (m.name) toStrip.add(m.name)
+          if (m.sourceName) toStrip.add(m.sourceName)
+        }
+      }
+      await stripClassificationColumns([...toStrip])
       await Promise.resolve(onContinue?.())
       clearClassifyDraft()
     } catch (e) {
@@ -940,6 +1112,7 @@ export default function Classify({
   }
 
   const suggestNcoCodes = () => {
+    if (selectedCol && skippedColumns.has(selectedCol)) return
     setNcoPanelOpen(true)
     if (!hasLlmKey) {
       setNcoLoading(false)
@@ -1187,10 +1360,37 @@ export default function Classify({
     setNcoPanelOpen(false)
   }
 
+  const applyLgdMatchRows = (targetCol, rows, matches) => {
+    setLgdMatchesByCol((prev) => ({ ...prev, [targetCol]: matches }))
+    setColumnCodes((prev) => {
+      const current = prev[targetCol] || rows
+      const nextRows = current.map((row) => {
+        const m = matches[row.value]
+        if (!m) {
+          return { ...row, code: '-', definition: '-' }
+        }
+        if (!m.auto_fill) return row
+        const code = String(m.code || m.lgd_code || '').trim()
+        if (!code || !/^\d+$/.test(code)) {
+          return { ...row, code: '-', definition: '-' }
+        }
+        return {
+          ...row,
+          code,
+          definition: m.title != null && m.title !== ''
+            ? String(m.title)
+            : (m.name_english != null && m.name_english !== '' ? String(m.name_english) : row.definition),
+        }
+      })
+      return { ...prev, [targetCol]: nextRows }
+    })
+  }
+
   const suggestLgdCodes = () => {
     const targetCol = selectedCol
-    if (!targetCol || !isLgdColumn(targetCol) || isOccupationColumn(targetCol)) return
-    const rows = columnCodes[targetCol] || []
+    if (targetCol && skippedColumns.has(targetCol)) return
+    const rows = (targetCol && columnCodes[targetCol]) || []
+    if (!targetCol || !columnOffersLgdSuggest(targetCol, rows)) return
     const values = rows.map((r) => r.value || r.code).filter(Boolean)
     if (!values.length) return
 
@@ -1215,37 +1415,88 @@ export default function Classify({
         return res.json()
       })
       .then((data) => {
-        const matches = data.matches || {}
-        setLgdMatchesByCol((prev) => ({ ...prev, [targetCol]: matches }))
-        if (!isLgdColumn(targetCol)) return
-        // Fill Code/Definition only when the steward clicks Suggest.
-        setColumnCodes((prev) => {
-          const current = prev[targetCol] || rows
-          const nextRows = current.map((row) => {
-            const m = matches[row.value]
-            // No directory hit → mark as not found (do not leave blank).
-            if (!m) {
-              return { ...row, code: '-', definition: '-' }
-            }
-            // Ambiguous / review-only: leave for steward pick; do not invent a code.
-            if (!m.auto_fill) return row
-            const code = String(m.code || m.lgd_code || '').trim()
-            if (!code || !/^\d+$/.test(code)) {
-              return { ...row, code: '-', definition: '-' }
-            }
-            return {
-              ...row,
-              code,
-              definition: m.title != null && m.title !== ''
-                ? String(m.title)
-                : (m.name_english != null && m.name_english !== '' ? String(m.name_english) : row.definition),
-            }
-          })
-          return { ...prev, [targetCol]: nextRows }
-        })
+        applyLgdMatchRows(targetCol, rows, data.matches || {})
       })
       .catch((e) => setLgdError(e.message))
       .finally(() => setLgdLoading(false))
+  }
+
+  const titlePlacesNeedSuggest = useMemo(() => {
+    if (!titlePlaceNames.length || titlePlacesDismissed) return false
+    const rows = columnCodes[TITLE_PLACES_COLUMN] || []
+    if (!rows.length) return true
+    // Hide banner once steward has filled any LGD code for title places.
+    return !rows.some((r) => {
+      const c = String(r?.code || '').trim()
+      return c && c !== '-'
+    })
+  }, [titlePlaceNames, titlePlacesDismissed, columnCodes])
+
+  const suggestTitlePlacesLgd = () => {
+    if (!titlePlaceNames.length || titlePlacesLgdLoading) return
+    const metaId = titlePlacesMetaId
+      || classifiedColumns.find((c) => c._metadataId)?._metadataId
+      || (Array.isArray(metadataIds) ? metadataIds[0] : metadataIds)
+    if (!metaId || String(metaId).startsWith('pending-')) {
+      setTitlePlacesLgdError('Publish a metadata group before suggesting LGD for title places.')
+      return
+    }
+    const rows = titlePlaceNames.map((value) => ({
+      value,
+      code: '',
+      definition: '',
+    }))
+    const districtCol = {
+      name: TITLE_PLACES_COLUMN,
+      concept: TITLE_PLACES_COLUMN,
+      note: 'Place names from table titles',
+      codes: rows,
+      _metadataId: metaId,
+    }
+    setClassifiedColumns((prev) => {
+      if (prev.some((c) => c.name === TITLE_PLACES_COLUMN)) {
+        return prev.map((c) => (c.name === TITLE_PLACES_COLUMN
+          ? { ...c, codes: rows, _metadataId: c._metadataId || metaId }
+          : c))
+      }
+      return [districtCol, ...prev]
+    })
+    setColumnCodes((prev) => ({ ...prev, [TITLE_PLACES_COLUMN]: cloneCodeRows(rows) }))
+    setSelectedCol(TITLE_PLACES_COLUMN)
+    setTitlePlacesLgdLoading(true)
+    setTitlePlacesLgdError('')
+    setLgdPanelOpen(true)
+    persistTargets(
+      [{ name: TITLE_PLACES_COLUMN, _metadataId: metaId }],
+      rows,
+      { markSavedName: TITLE_PLACES_COLUMN },
+    )
+    fetch('/api/catalogue/match-lgd', withAuthHeaders({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ values: titlePlaceNames }),
+    }))
+      .then(async (res) => {
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ detail: 'LGD matching failed' }))
+          const detail = err.detail
+          throw new Error(
+            typeof detail === 'string'
+              ? detail
+              : (Array.isArray(detail) ? detail.map((d) => d.msg || d).join('; ') : 'LGD matching failed'),
+          )
+        }
+        return res.json()
+      })
+      .then((data) => {
+        applyLgdMatchRows(TITLE_PLACES_COLUMN, rows, data.matches || {})
+        setTitlePlacesDismissed(true)
+      })
+      .catch((e) => {
+        setTitlePlacesLgdError(e.message)
+        setLgdError(e.message)
+      })
+      .finally(() => setTitlePlacesLgdLoading(false))
   }
 
   const selectHarmoniseEntry = (id) => setOpenRule(id)
@@ -1347,6 +1598,37 @@ export default function Classify({
         <div className={`${cardClass} p-[18px]`}>No classification columns found for this dataset.</div>
       )}
 
+      {onClassificationPage && showClassifyBody && titlePlacesNeedSuggest && (
+        <div className="rounded-lg border border-line bg-[#FBF9F4] px-4 py-3.5">
+          <p className="m-0 text-[13.5px] leading-snug text-ink">
+            Found these place names in table titles:{' '}
+            <span className="font-semibold">{titlePlaceNames.join(', ')}</span>.
+            Would you like to fill LGD codes and definitions for these?
+          </p>
+          <div className="mt-3 flex flex-wrap items-center gap-2.5">
+            <Button
+              type="button"
+              variant="primary"
+              disabled={titlePlacesLgdLoading}
+              onClick={suggestTitlePlacesLgd}
+            >
+              {titlePlacesLgdLoading ? 'Suggesting LGD…' : 'Suggest LGD'}
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={titlePlacesLgdLoading}
+              onClick={() => setTitlePlacesDismissed(true)}
+            >
+              Dismiss
+            </Button>
+            {titlePlacesLgdError ? (
+              <span className="text-[12.5px] text-[#a15c00]">{titlePlacesLgdError}</span>
+            ) : null}
+          </div>
+        </div>
+      )}
+
       {onClassificationPage && showClassifyBody && (
         <div className={cardClass}>
           <ColumnChipGrid
@@ -1356,17 +1638,21 @@ export default function Classify({
             saving={saving}
             incompleteNames={incompleteColumnNames}
             highlightIncomplete={highlightIncomplete}
+            skippedNames={skippedColumns}
             fillAllAiLoading={fillAllAiLoading}
             fillAiBusy={fillAiLoading}
             fillAllAiError={fillAiError}
-            canFillAll={classifiedColumns.some((c) => (columnCodes[c.name] || []).length > 0)}
+            canFillAll={classifiedColumns.some((c) => !skippedColumns.has(c.name) && (columnCodes[c.name] || []).length > 0)}
             onFillAllAi={fillAllDefinitionsWithAi}
+            onApplySkippedColumns={applySkippedColumns}
           />
           {activeColumn && (
             <CodeListEditor
               column={activeColumn}
               codes={activeCodes}
               dirty={columnDirty}
+              skipped={skippedColumns.has(activeColumn.name)}
+              onUnskip={() => unskipColumn(activeColumn.name)}
               fillAiLoading={fillAiLoading}
               fillAiError={fillAllAiLoading ? '' : fillAiError}
               onFillAi={() => fillDefinitionsWithAi({
@@ -1415,6 +1701,7 @@ export default function Classify({
           harmDirty={harmDirty}
           ncoMatchesByCol={ncoMatchesByCol}
           lgdMatchesByCol={lgdMatchesByCol}
+          skippedNames={skippedColumns}
           onVerifyAndSave={verifyAndSaveHarmoniseEntry}
           onSaveChanges={persistHarmoniseEntry}
           onFieldChange={setHarmField}

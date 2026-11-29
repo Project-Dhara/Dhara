@@ -25,6 +25,8 @@ from app.services.catalogue.group_export import (
     build_group_download_zip,
     build_groups_download_zip,
 )
+from app.services.ingestion.wizard.table_export import content_disposition_attachment
+
 from app.services.catalogue.query import (
     get_catalogue_group as query_catalogue_group,
     list_catalogue_datasets as query_catalogue_datasets,
@@ -34,6 +36,7 @@ from app.services.classification.classifications import (
     get_definition_facts,
     get_metadata_group_classifications,
     get_recent_classification_columns,
+    remove_metadata_group_classification_columns,
     update_metadata_group_classification_column,
 )
 from app.services.classification.nco_aliases import upsert_nco_aliases
@@ -120,7 +123,7 @@ async def download_catalogue_groups(
         content=payload,
         media_type="application/zip",
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Disposition": content_disposition_attachment(filename),
         },
     )
 
@@ -162,27 +165,40 @@ async def download_catalogue_group(metadata_id: str, user_email: str = Depends(r
         content=payload,
         media_type="application/zip",
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Disposition": content_disposition_attachment(filename),
         },
     )
 
 
 @router.get("/api/catalogue/metadata-groups/{metadata_id}/classifications")
 async def get_classifications(metadata_id: str, user_email: str = Depends(require_user_email)):
-    """Classification columns + code lists for the Classify step."""
+    """Classification columns + code lists for the Classify step.
+
+    Also returns ``title_place_names`` when district/area labels appear in
+    published table titles (e.g. marriage registration stacks).
+    """
     def _run():
+        from app.services.classification.title_places import (
+            title_place_names_from_dataset_titles,
+        )
+
         with session_scope() as session:
-            return get_metadata_group_classifications(
-                dbapi_connection(session), metadata_id
+            conn = dbapi_connection(session)
+            columns = get_metadata_group_classifications(conn, metadata_id)
+            places = (
+                title_place_names_from_dataset_titles(conn, metadata_id)
+                if columns is not None
+                else []
             )
+            return columns, places
 
     try:
-        columns = await asyncio.to_thread(_run)
+        columns, title_place_names = await asyncio.to_thread(_run)
     except Exception as e:
         raise HTTPException(500, f"Failed to load classifications: {e}")
     if columns is None:
         raise HTTPException(404, f"No metadata group found for {metadata_id}")
-    return {"columns": columns}
+    return {"columns": columns, "title_place_names": title_place_names}
 
 
 @router.get("/api/catalogue/classifications/recent")
@@ -204,9 +220,31 @@ async def update_classification_column(
     user_email: str = Depends(require_user_email),
 ):
     """Persist edited code/definition rows for one classification column,
-    or several alias columns that share the same categorical values."""
+    or several alias columns that share the same categorical values.
+
+    Pass ``remove: true`` (with column_name / column_names) to drop skipped
+    dimensions so catalogue download does not append Code/Definition for them.
+    """
     column_name = body.column_name
     column_names = body.column_names
+    names = [n for n in (column_names or ([column_name] if column_name else [])) if n]
+    if body.remove:
+        if not names:
+            raise HTTPException(400, "column_name (or column_names) required when remove=true")
+
+        def _remove():
+            with session_scope() as session:
+                return remove_metadata_group_classification_columns(
+                    dbapi_connection(session),
+                    metadata_id,
+                    names,
+                )
+
+        ok = await asyncio.to_thread(_remove)
+        if not ok:
+            raise HTTPException(404, f"No metadata group found for {metadata_id}")
+        return {"status": "ok", "removed": True}
+
     codes = body.codes
     if codes is None or (not column_name and not column_names):
         raise HTTPException(400, "column_name (or column_names) and codes are required")
