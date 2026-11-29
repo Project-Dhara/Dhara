@@ -10,17 +10,53 @@
     body {
       font-family: "Segoe UI", system-ui, sans-serif;
       background: #0f1a14; color: #e8f1ec;
-      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      display: flex; flex-direction: column; align-items: center;
+      padding: 28px 24px 20px; box-sizing: border-box;
       -webkit-app-region: drag; user-select: none;
+      overflow: hidden;
     }
-    img { width: 168px; height: auto; border-radius: 12px; }
-    h1 { font-size: 22px; font-weight: 600; margin: 14px 0 4px; }
+    .shell { width: 100%; max-width: 460px; display: flex; flex-direction: column; align-items: center; }
+    img { width: 120px; height: auto; border-radius: 12px; }
+    h1 { font-size: 22px; font-weight: 600; margin: 12px 0 2px; }
+    #phase { font-size: 13px; color: #8fae9e; margin-bottom: 8px; }
     #msg { font-size: 14px; color: #b9cfc3; min-height: 20px; text-align: center; max-width: 420px; }
-    .bar { width: 340px; height: 6px; background: #223229; border-radius: 3px; margin-top: 18px; overflow: hidden; }
+    .bar { width: 100%; height: 6px; background: #223229; border-radius: 3px; margin-top: 14px; overflow: hidden; }
     .bar > div { height: 100%; width: 0; background: #4cc38a; transition: width .35s ease; }
-    #warn { margin-top: 14px; max-width: 420px; font-size: 12.5px; color: #f2c46d; text-align: center; }
-    #err { margin-top: 14px; max-width: 440px; font-size: 13.5px; color: #ff9b8f; text-align: center; line-height: 1.45; }
-    .actions { margin-top: 18px; display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; -webkit-app-region: no-drag; }
+    #pct { font-size: 12px; color: #8fae9e; margin-top: 6px; align-self: flex-end; }
+    #warn { margin-top: 12px; max-width: 420px; font-size: 12.5px; color: #f2c46d; text-align: center; }
+    #err { margin-top: 12px; max-width: 440px; font-size: 13.5px; color: #ff9b8f; text-align: center; line-height: 1.45; }
+    .deps-toggle {
+      margin-top: 18px; width: 100%; text-align: left;
+      background: #16261e; border: 1px solid #2a4535; border-radius: 8px;
+      padding: 10px 12px; cursor: pointer; font-size: 13px; color: #c5ddd0;
+      -webkit-app-region: no-drag;
+    }
+    .deps-toggle:hover { background: #1b2f24; }
+    #deps-panel {
+      width: 100%; max-height: 0; overflow: hidden;
+      transition: max-height .25s ease;
+      -webkit-app-region: no-drag;
+    }
+    #deps-panel.open { max-height: 280px; overflow-y: auto; margin-top: 8px; }
+    .dep {
+      background: #121f18; border: 1px solid #243a2e; border-radius: 8px;
+      padding: 10px 12px; margin-bottom: 8px; font-size: 12.5px;
+    }
+    .dep-head { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+    .dep-icon { width: 18px; text-align: center; flex-shrink: 0; }
+    .dep-op { color: #9eb5a8; margin-top: 4px; font-weight: 400; }
+    .dep-err { color: #ff9b8f; margin-top: 6px; font-size: 12px; line-height: 1.35; }
+    .dep-bar { height: 4px; background: #223229; border-radius: 2px; margin-top: 8px; overflow: hidden; }
+    .dep-bar > div { height: 100%; background: #4cc38a; width: 0; transition: width .3s; }
+    .dep-actions { margin-top: 6px; display: flex; gap: 6px; flex-wrap: wrap; }
+    .dep-actions button {
+      font-size: 11px; padding: 4px 8px;
+      background: #1f3a2d; color: #e8f1ec; border: 1px solid #2f5742; border-radius: 4px; cursor: pointer;
+    }
+    .dep-logs { display: none; margin-top: 8px; font-size: 11px; color: #8fa99a; max-height: 120px; overflow-y: auto;
+      font-family: Consolas, monospace; white-space: pre-wrap; border-top: 1px solid #243a2e; padding-top: 6px; }
+    .dep-logs.show { display: block; }
+    .actions { margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; -webkit-app-region: no-drag; }
     button {
       background: #1f3a2d; color: #e8f1ec; border: 1px solid #2f5742; border-radius: 6px;
       padding: 7px 14px; font-size: 13px; cursor: pointer; font-family: inherit;
@@ -31,28 +67,56 @@
   </style>
 </head>
 <body>
-  <img src="logo.png" alt="" />
-  <h1>Dhara</h1>
-  <div id="msg">Starting…</div>
-  <div class="bar" id="bar"><div id="fill"></div></div>
-  <div id="warn" class="hidden"></div>
-  <div id="err" class="hidden"></div>
-  <div class="actions hidden" id="actions"></div>
+  <div class="shell">
+    <img src="logo.png" alt="" />
+    <h1>Dhara</h1>
+    <div id="phase">Installing Dhara</div>
+    <div id="msg">Preparing…</div>
+    <div class="bar" id="bar"><div id="fill"></div></div>
+    <div id="pct">0%</div>
+
+    <div class="deps-toggle hidden" id="deps-toggle" role="button" tabindex="0">▶ Dependencies</div>
+    <div id="deps-panel"></div>
+
+    <div id="warn" class="hidden"></div>
+    <div id="err" class="hidden"></div>
+    <div class="actions hidden" id="actions"></div>
+  </div>
 
   <script>
     (function () {
       var msg = document.getElementById('msg')
+      var phase = document.getElementById('phase')
       var bar = document.getElementById('bar')
       var fill = document.getElementById('fill')
+      var pct = document.getElementById('pct')
       var warn = document.getElementById('warn')
       var err = document.getElementById('err')
       var actions = document.getElementById('actions')
+      var depsToggle = document.getElementById('deps-toggle')
+      var depsPanel = document.getElementById('deps-panel')
+      var depsExpanded = false
+      var lastDeps = []
+
+      function statusIcon(st) {
+        if (st === 'completed') return '✓'
+        if (st === 'failed') return '✕'
+        if (st === 'skipped') return '–'
+        if (st === 'downloading') return '↓'
+        if (st === 'installing' || st === 'configuring') return '…'
+        if (st === 'checking') return '…'
+        return '○'
+      }
 
       function btn(label, action, primary) {
         var b = document.createElement('button')
         b.textContent = label
         if (primary) b.className = 'primary'
         b.onclick = function () {
+          if (action.indexOf('retry:') === 0) {
+            window.dharaSplash.retryDependency(action.slice(6))
+            return
+          }
           window.dharaSplash.action(action)
           if (action === 'copy-diagnostics') {
             b.textContent = 'Copied'
@@ -68,14 +132,112 @@
         actions.classList.toggle('hidden', list.length === 0)
       }
 
+      function renderDeps(list) {
+        if (!list || !list.length) {
+          depsToggle.classList.add('hidden')
+          depsPanel.innerHTML = ''
+          return
+        }
+        depsToggle.classList.remove('hidden')
+        var n = list.length
+        depsToggle.textContent = (depsExpanded ? '▼' : '▶') + ' Dependencies (' + n + ')'
+        if (!depsExpanded) return
+        depsPanel.classList.add('open')
+        depsPanel.innerHTML = ''
+        list.forEach(function (d) {
+          var el = document.createElement('div')
+          el.className = 'dep'
+          var head = document.createElement('div')
+          head.className = 'dep-head'
+          var ic = document.createElement('span')
+          ic.className = 'dep-icon'
+          ic.textContent = statusIcon(d.status)
+          head.appendChild(ic)
+          head.appendChild(document.createTextNode(d.name))
+          el.appendChild(head)
+          var op = document.createElement('div')
+          op.className = 'dep-op'
+          var line = d.currentOperation || d.description
+          if (d.status === 'downloading' && d.progress != null) line += '  ' + d.progress + '%'
+          op.textContent = line
+          el.appendChild(op)
+          if (d.progress != null && (d.status === 'downloading' || d.status === 'installing')) {
+            var db = document.createElement('div')
+            db.className = 'dep-bar'
+            var df = document.createElement('div')
+            df.style.width = Math.max(2, d.progress) + '%'
+            db.appendChild(df)
+            el.appendChild(db)
+          }
+          if (d.error) {
+            var er = document.createElement('div')
+            er.className = 'dep-err'
+            er.textContent = d.error
+            el.appendChild(er)
+          }
+          var act = document.createElement('div')
+          act.className = 'dep-actions'
+          if (d.status === 'failed' && d.canRetry) {
+            act.appendChild(btn('Retry', 'retry:' + d.id, true))
+          }
+          if (d.logs && d.logs.length) {
+            var logBtn = btn('View details', 'logs:' + d.id, false)
+            logBtn.dataset.depId = d.id
+            logBtn.onclick = function () {
+              var logsEl = el.querySelector('.dep-logs')
+              if (logsEl) logsEl.classList.toggle('show')
+            }
+            act.appendChild(logBtn)
+          }
+          el.appendChild(act)
+          if (d.logs && d.logs.length) {
+            var logsEl = document.createElement('div')
+            logsEl.className = 'dep-logs'
+            logsEl.textContent = d.logs.map(function (l) {
+              return l.at + '  [' + l.stage + ']  ' + l.message
+            }).join('\n')
+            el.appendChild(logsEl)
+          }
+          depsPanel.appendChild(el)
+        })
+      }
+
+      depsToggle.onclick = function () {
+        depsExpanded = !depsExpanded
+        depsPanel.classList.toggle('open', depsExpanded)
+        renderDeps(lastDeps)
+      }
+      depsToggle.onkeydown = function (e) { if (e.key === 'Enter' || e.key === ' ') depsToggle.onclick() }
+
+      function renderSetup(snap) {
+        if (!snap) return
+        lastDeps = snap.dependencies || []
+        phase.textContent = snap.setupComplete ? 'Starting Dhara' : 'Installing Dhara'
+        msg.textContent = snap.overallMessage || 'Installing dependencies…'
+        bar.classList.remove('hidden')
+        var p = snap.overallPercent || 0
+        fill.style.width = Math.max(2, Math.min(100, p)) + '%'
+        pct.textContent = p + '%'
+        renderDeps(lastDeps)
+        if (snap.phase === 'failed') {
+          err.textContent = 'Some dependencies could not be installed. Expand Dependencies for details.'
+          err.classList.remove('hidden')
+          setActions([['Try again', 'setup-retry', true], ['Open logs folder', 'open-logs'], ['Quit', 'quit']])
+        } else if (snap.phase === 'complete') {
+          err.classList.add('hidden')
+        }
+      }
+
       function render(evt) {
         if (!evt) return
         if (evt.warning) { warn.textContent = evt.warning; warn.classList.remove('hidden') }
         else { warn.classList.add('hidden') }
 
         if (evt.error) {
+          phase.textContent = 'Dhara could not start'
           msg.textContent = 'Dhara could not start'
           bar.classList.add('hidden')
+          pct.classList.add('hidden')
           err.textContent = evt.error
           err.classList.remove('hidden')
           setActions([
@@ -87,22 +249,35 @@
           return
         }
         err.classList.add('hidden')
+        pct.classList.remove('hidden')
 
         if (evt.step === 'stopped') {
+          phase.textContent = 'Dhara'
           msg.textContent = 'Dhara services are stopped'
           bar.classList.add('hidden')
           setActions([['Start services', 'start', true], ['Quit', 'quit']])
           return
         }
 
+        if (evt.step === 'ready') {
+          phase.textContent = 'Dhara'
+          msg.textContent = 'Dhara is ready'
+        }
+
         bar.classList.remove('hidden')
         msg.textContent = evt.message || 'Starting…'
-        fill.style.width = Math.max(2, Math.min(100, evt.percent || 0)) + '%'
-        setActions([])
+        var p2 = Math.min(100, evt.percent || 0)
+        fill.style.width = Math.max(2, p2) + '%'
+        pct.textContent = p2 + '%'
+        if (evt.step !== 'ready' && evt.step !== 'stopped') setActions([])
       }
 
+      window.dharaSplash.onDependencies(renderSetup)
       window.dharaSplash.onProgress(render)
-      window.dharaSplash.ready().then(render)
+      window.dharaSplash.ready().then(function (state) {
+        if (state && state.dependencies) renderSetup(state)
+        else if (state && state.step) render(state)
+      })
     })()
   </script>
 </body>

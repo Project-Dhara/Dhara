@@ -11,6 +11,7 @@
     "clean": "node scripts/clean.mjs",
     "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/main/dependency-manager.test.js",
     "start": "npm run build && electron .",
     "fetch-deps": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-win-deps.ps1",
     "prepare-backend": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-backend.ps1",

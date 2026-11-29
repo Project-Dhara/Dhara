@@ -20,6 +20,7 @@ import {
   syncGemmaTermsOnStartup,
 } from './gemma-terms'
 import { dirs } from './paths'
+import { dependencyManager } from './dependency-manager'
 import { ServiceSupervisor } from './supervisor'
 import { WindowManager } from './windows'
 
@@ -29,6 +30,7 @@ const MAX_UPLOAD_READ_BYTES = 200 * 1024 * 1024
 export interface SplashActions {
   start: () => void
   quit: () => void
+  setupRetry: () => void
 }
 
 /** Only the top-level frame of a page served from our own loopback origin may call app IPC. */
@@ -219,8 +221,19 @@ export function registerIpc(sup: ServiceSupervisor, windows: WindowManager, spla
       case 'quit':
         splash.quit()
         return true
+      case 'setup-retry':
+        splash.setupRetry()
+        return true
       default:
         throw new Error('Unknown action')
     }
+  })
+  ipcMain.handle('splash:retry-dependency', async (e, id: unknown) => {
+    assertSplash(e)
+    const depId = String(id || '')
+    const result = await dependencyManager.retryDependency(depId, { job: sup.job })
+    windows.sendDependencySnapshot(dependencyManager.snapshot())
+    if (result.ok) splash.start()
+    return result
   })
 }

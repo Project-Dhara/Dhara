@@ -19,6 +19,8 @@
   WriteRegStr HKCU "Software\Dhara" "GemmaTermsHash" "${GEMMA_TERMS_HASH}"
 !endif
   skip_gemma_marker:
+  ; First launch runs the in-app dependency setup wizard (see dependency-manager).
+  WriteRegDWORD HKCU "Software\Dhara" "NeedsDependencySetup" 1
 !macroend
 
 !macro customUnInit

@@ -2,6 +2,7 @@ import * as path from 'node:path'
 import { BrowserWindow, app, session, shell, Menu, type WebContents, type WebPreferences } from 'electron'
 import { log } from './logger'
 import { iconPath, rendererFile } from './paths'
+import { DependencyManagerSnapshot } from './dependency-types'
 import { ProgressEvent } from './types'
 
 /** Splash + main window management. */
@@ -10,6 +11,7 @@ export class WindowManager {
   private main: BrowserWindow | null = null
   private quitting = false
   private lastProgress: ProgressEvent | null = null
+  private lastDependencies: DependencyManagerSnapshot | null = null
   private currentOrigin: string | null = null
   private onSessionEnd: (() => void) | null = null
 
@@ -34,15 +36,15 @@ export class WindowManager {
     return !!this.splash && !this.splash.isDestroyed() && this.splash.webContents.id === id
   }
 
-  get lastSplashState(): ProgressEvent | null {
-    return this.lastProgress
+  get lastSplashState(): ProgressEvent | DependencyManagerSnapshot | null {
+    return this.lastDependencies ?? this.lastProgress
   }
 
   private ensureSplash(): BrowserWindow {
     if (this.splash && !this.splash.isDestroyed()) return this.splash
     const win = new BrowserWindow({
       width: 520,
-      height: 400,
+      height: 520,
       useContentSize: true,
       frame: false,
       resizable: false,
@@ -89,6 +91,13 @@ export class WindowManager {
     this.lastProgress = evt
     if (this.splash && !this.splash.isDestroyed() && !this.splash.webContents.isLoading()) {
       this.splash.webContents.send('splash:progress', evt)
+    }
+  }
+
+  sendDependencySnapshot(snap: DependencyManagerSnapshot): void {
+    this.lastDependencies = snap
+    if (this.splash && !this.splash.isDestroyed() && !this.splash.webContents.isLoading()) {
+      this.splash.webContents.send('splash:dependencies', snap)
     }
   }
 

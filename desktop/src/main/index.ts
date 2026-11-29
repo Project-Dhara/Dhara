@@ -1,4 +1,6 @@
 import { app } from 'electron'
+import { dependencyManager } from './dependency-manager'
+import { readInstallState } from './dependency-persist'
 import { copyDiagnosticsToClipboard, openLogsFolder, registerIpc } from './ipc'
 import { log } from './logger'
 import { abortPullFireAndForget } from './ollama'
@@ -20,6 +22,37 @@ const supervisor = new ServiceSupervisor()
 const windows = new WindowManager()
 let tray: DharaTray | null = null
 let quitInProgress = false
+let setupRan = false
+
+function pushDependencyUi(): void {
+  windows.sendDependencySnapshot(dependencyManager.snapshot())
+}
+
+async function runFirstRunSetup(): Promise<boolean> {
+  if (process.platform !== 'win32') return true
+  const st = readInstallState()
+  if (st.setupComplete && setupRan) return true
+  if (st.setupComplete && !process.argv.includes('--setup')) {
+    setupRan = true
+    return true
+  }
+  dependencyManager.on('update', pushDependencyUi)
+  pushDependencyUi()
+  const res = await dependencyManager.runSetup({ job: supervisor.job })
+  pushDependencyUi()
+  setupRan = true
+  if (!res.ok) {
+    windows.sendProgress({
+      step: 'error',
+      message: res.error ?? 'Installation could not be completed.',
+      percent: dependencyManager.snapshot().overallPercent,
+      error: res.error ?? 'Installation could not be completed.',
+    })
+    windows.showSplash()
+    return false
+  }
+  return true
+}
 
 process.on('uncaughtException', (err) => log.error('uncaughtException', err))
 process.on('unhandledRejection', (err) => log.error('unhandledRejection', err))
@@ -29,6 +62,8 @@ process.on('unhandledRejection', (err) => log.error('unhandledRejection', err))
 async function startServices(): Promise<void> {
   windows.hideMain()
   windows.showSplash()
+  const setupOk = await runFirstRunSetup()
+  if (!setupOk) return
   const res = await supervisor.start()
   if (res.ok && supervisor.origin) {
     windows.showMain(supervisor.origin)
@@ -130,6 +165,13 @@ if (!gotLock) {
     registerIpc(supervisor, windows, {
       start: () => void startServices(),
       quit: () => void quitApp(),
+      setupRetry: () => {
+        void (async () => {
+          const res = await dependencyManager.runSetup({ job: supervisor.job, force: true })
+          pushDependencyUi()
+          if (res.ok) await startServices()
+        })()
+      },
     })
 
     tray = new DharaTray({

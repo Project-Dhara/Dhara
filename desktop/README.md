@@ -11,6 +11,16 @@ everything Dhara needs — there is nothing else to install and nothing to confi
 | **Shell** | Electron: splash, tray, one window pointed at the API origin |
 
 There is no Docker, WSL, Compose, or Node.js server at runtime. Cloud / API-key LLMs are the default.
+
+### First-run dependency setup (installer experience)
+
+After NSIS finishes copying files (`runAfterFinish`), Dhara shows an **Installing Dhara** splash with
+overall progress and an expandable **Dependencies** list. A central `DependencyManager`
+(`src/main/dependency-manager.ts`) verifies bundled runtimes, can **download and provision Ollama** into
+`%LOCALAPPDATA%\Dhara\runtime\ollama` when the installer was built with `-SkipOllama`, pulls the optional
+`gemma3:1b` model when Gemma Terms are accepted, then starts the normal `ServiceSupervisor` pipeline.
+Progress is weighted per dependency (not fabricated). State is persisted in
+`%LOCALAPPDATA%\Dhara\install-state.json` so retries and interrupted setups can resume.
 Optional local inference uses a **bundled** [Ollama](https://ollama.com) **0.6+** runtime (fetched by
 `scripts/fetch-ollama.ps1` into `resources/win-x64/ollama`) plus **`gemma3:1b`** (~800 MB pull on first
 use) via **Settings → Run a local model (optional)**. Ollama starts only when that Settings flow needs

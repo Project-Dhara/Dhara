@@ -2,7 +2,12 @@ import * as fs from 'node:fs'
 import { JobObject } from './job-object'
 import { log } from './logger'
 import { ManagedProcess } from './managed-process'
-import { OLLAMA_ORIGIN, dirs, files, runtime } from './paths'
+import {
+  resolveOllamaBundledOrManagedPresent,
+  resolveOllamaDir,
+  resolveOllamaExe,
+} from './managed-ollama-paths'
+import { OLLAMA_ORIGIN, dirs, files } from './paths'
 
 const READY_TIMEOUT_MS = 60_000
 const READY_POLL_MS = 400
@@ -22,7 +27,7 @@ export interface EnsureOllamaResult {
 
 export function bundledOllamaPresent(): boolean {
   try {
-    return fs.existsSync(runtime.ollamaExe())
+    return resolveOllamaBundledOrManagedPresent()
   } catch {
     return false
   }
@@ -86,8 +91,8 @@ export async function ensureOllamaRunning(job?: JobObject | null): Promise<Ensur
     }
 
     const modelsDir = dirs.ollamaModels()
-    const exe = runtime.ollamaExe()
-    const cwd = runtime.ollamaDir()
+    const exe = resolveOllamaExe()
+    const cwd = resolveOllamaDir()
     log.info(`starting bundled ollama serve (${exe})`)
 
     proc = await ManagedProcess.spawn({
