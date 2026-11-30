@@ -32,8 +32,11 @@ backend/.env
 backend/venv/
 frontend/.env
 
-#Installer
-installers/
+# Desktop installer output (repo root installers/) — commit *.exe + *.blockmap only; use Git LFS for .exe
+installers/win-unpacked/
+installers/builder-debug.yml
+installers/builder-effective-config.yaml
+installers/.icon-ico/
 
 #cursor
 .cursor\plans
