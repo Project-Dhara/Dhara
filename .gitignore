@@ -38,8 +38,8 @@ installers/builder-debug.yml
 installers/builder-effective-config.yaml
 installers/.icon-ico/
 
-#cursor
-.cursor\plans
+# Cursor IDE (local plans — not project source)
+.cursor/plans/
 # Node
 frontend/node_modules/
 frontend/dist/
@@ -85,13 +85,8 @@ frontend/tsconfig.tsbuildinfo
 backend/pdf_pipeline_test_report.json
 .playwright-mcp/
 
-Testing files
+# Testing files
 .venv312
-.cursor/plans/diagnose_roads_lgd_confusion_6e933309.plan.md
-.cursor/plans/gemma_terms_gate_03549582.plan.md
-.cursor/plans/hindi_cpu_defs_fix_2e875c2e.plan.md
-.cursor/plans/marriage_district_lgd_b0fc9bdb.plan.md
-.cursor/plans/nic_suggest_codes_ba30c101.plan.md
 releases/DharaSetup-0.1.0-x64.exe
 releases/DharaSetup-0.1.0-x64.exe.blockmap
 releases/DharaSetup-0.1.1-x64.exe
