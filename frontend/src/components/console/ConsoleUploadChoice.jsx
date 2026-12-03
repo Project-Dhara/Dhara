@@ -5,6 +5,7 @@ import { ArrowRight, Plus, X } from 'lucide-react'
 import Button from '../ui/Button'
 import ErrorBanner from '../ui/ErrorBanner'
 import { isDatasetFile, useSinglePdfUpload } from '../../lib/datasetUpload'
+import { namesFromPreviewDatasets } from '../../lib/existingDatasetNames'
 
 export function stepInfoFor(step) {
   return [
@@ -36,7 +37,7 @@ export function stepInfoFor(step) {
     },
     {
       title: 'Harmonisation',
-      purpose: 'Verify clubbed values and set catalogue placement.',
+      purpose: 'Verify clubbed values across related tables.',
       next: 'Next: publish this release.',
     },
     {
@@ -121,9 +122,17 @@ export function UploadChoice({
   onMetadataFileRemove,
   sqlPanel,
   disabled = false,
+  /** Filenames already extracted in the current job (append mode). */
+  existingDatasetNames = [],
+  appendMode = false,
+  /** Leave append mode without uploading (restore prior stage). */
+  onCancelAppend = undefined,
+  cancelAppendLabel = 'Back to preview',
 }) {
-  const datasetInputRef = useRef(null)
-  const metadataInputRef = useRef(null)
+  // One shared <input type="file"> — two separate inputs break onChange after the
+  // first pick in Chromium/Electron (see BatchUpload.jsx).
+  const fileInputRef = useRef(null)
+  const pickTargetRef = useRef('dataset') // 'dataset' | 'metadata'
   const [datasetDragging, setDatasetDragging] = useState(false)
   const [metadataDragging, setMetadataDragging] = useState(false)
 
@@ -132,6 +141,7 @@ export function UploadChoice({
   const singlePdfQueued = useSinglePdfUpload(datasetFiles)
   const uploadsBlocked = disabled || processing || pdfUploading
   const showStartProcessing = fileTab && hasDatasetFiles && onStartProcessing
+  const alreadyExtractedNames = namesFromPreviewDatasets(existingDatasetNames)
 
   const routeDatasetFiles = (fileList) => {
     if (uploadsBlocked) return
@@ -144,6 +154,22 @@ export function UploadChoice({
     if (uploadsBlocked) return
     const files = Array.from(fileList || []).filter((f) => /\.(xlsx|xls)$/i.test(f.name))
     if (files.length) onMetadataFilesAdd?.(files)
+  }
+
+  const openPicker = (target) => {
+    if (uploadsBlocked && target === 'dataset') return
+    if (pdfUploading && target === 'metadata') return
+    pickTargetRef.current = target
+    const input = fileInputRef.current
+    if (!input) return
+    input.accept = target === 'metadata' ? '.xlsx,.xls' : '.pdf,.xlsx,.xls,.csv'
+    input.multiple = true
+    input.click()
+  }
+
+  const onFilesChosen = (fileList) => {
+    if (pickTargetRef.current === 'metadata') takeMetadataFiles(fileList)
+    else routeDatasetFiles(fileList)
   }
 
   const dropZoneClass = (dragging) =>
@@ -165,26 +191,13 @@ export function UploadChoice({
   return (
     <div className="flex flex-col gap-4">
       <input
-        ref={datasetInputRef}
+        ref={fileInputRef}
         type="file"
         accept=".pdf,.xlsx,.xls,.csv"
         multiple
         className="hidden"
-        disabled={uploadsBlocked}
         onChange={(e) => {
-          routeDatasetFiles(e.target.files)
-          e.target.value = ''
-        }}
-      />
-      <input
-        ref={metadataInputRef}
-        type="file"
-        accept=".xlsx,.xls"
-        multiple
-        className="hidden"
-        disabled={uploadsBlocked}
-        onChange={(e) => {
-          takeMetadataFiles(e.target.files)
+          onFilesChosen(e.target.files)
           e.target.value = ''
         }}
       />
@@ -224,8 +237,8 @@ export function UploadChoice({
               <div
                 role="button"
                 tabIndex={uploadsBlocked ? -1 : 0}
-                onClick={() => !uploadsBlocked && datasetInputRef.current?.click()}
-                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); !uploadsBlocked && datasetInputRef.current?.click() } }}
+                onClick={() => openPicker('dataset')}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPicker('dataset') } }}
                 onDragOver={(e) => { if (uploadsBlocked) return; e.preventDefault(); setDatasetDragging(true) }}
                 onDragLeave={() => setDatasetDragging(false)}
                 onDrop={(e) => {
@@ -248,6 +261,13 @@ export function UploadChoice({
                       Save an API key in Settings before uploading PDF, XLSX, or SQL datasets.
                     </div>
                   </>
+                ) : appendMode ? (
+                  <>
+                    <div className="text-[15px] font-semibold tracking-tight text-ink">Add more dataset files</div>
+                    <div className="max-w-[280px] text-[13px] leading-snug text-ink-soft">
+                      Your current extract is kept. Add new PDF, XLSX, or CSV files, then start processing to merge them in.
+                    </div>
+                  </>
                 ) : hasDatasetFiles ? (
                   <>
                     <div className="text-[15px] font-semibold tracking-tight text-ink">Files ready</div>
@@ -264,6 +284,19 @@ export function UploadChoice({
                   </>
                 )}
               </div>
+              {appendMode && alreadyExtractedNames.length > 0 && (
+                <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+                  <li className="text-[11px] font-semibold uppercase tracking-wide text-ink-soft">Already extracted</li>
+                  {alreadyExtractedNames.map((name) => (
+                    <li
+                      key={name}
+                      className="rounded-md border border-line bg-[#f7f3ea] px-2.5 py-1.5 font-sans text-[12.5px] text-ink-soft"
+                    >
+                      {name}
+                    </li>
+                  ))}
+                </ul>
+              )}
               {hasDatasetFiles && (
                 <DatasetFileList files={datasetFiles} onRemove={onDatasetFileRemove} />
               )}
@@ -285,8 +318,8 @@ export function UploadChoice({
             <div
               role="button"
               tabIndex={0}
-              onClick={() => !pdfUploading && metadataInputRef.current?.click()}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); !pdfUploading && metadataInputRef.current?.click() } }}
+              onClick={() => openPicker('metadata')}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPicker('metadata') } }}
               onDragOver={(e) => { e.preventDefault(); setMetadataDragging(true) }}
               onDragLeave={() => setMetadataDragging(false)}
               onDrop={(e) => {
@@ -310,21 +343,28 @@ export function UploadChoice({
           </div>
         </div>
       </div>
-      {showStartProcessing && (
+      {(showStartProcessing || (appendMode && onCancelAppend)) && (
         <div className="flex flex-wrap items-center gap-3">
-          <Button
-            disabled={uploadsBlocked}
-            onClick={() => !uploadsBlocked && onStartProcessing?.()}
-          >
-            {processing && (
-              <span className="mr-1.5 inline-block h-[13px] w-[13px] animate-spin rounded-full border-2 border-white/50 border-t-white" />
-            )}
-            <span className="inline-flex items-center gap-1.5">
-              {processing ? 'Processing…' : 'Start processing'}
-              {!processing && <ArrowRight className="h-4 w-4" strokeWidth={2} aria-hidden />}
-            </span>
-          </Button>
-          {!processing && (
+          {showStartProcessing && (
+            <Button
+              disabled={uploadsBlocked}
+              onClick={() => !uploadsBlocked && onStartProcessing?.()}
+            >
+              {processing && (
+                <span className="mr-1.5 inline-block h-[13px] w-[13px] animate-spin rounded-full border-2 border-white/50 border-t-white" />
+              )}
+              <span className="inline-flex items-center gap-1.5">
+                {processing ? 'Processing…' : 'Start processing'}
+                {!processing && <ArrowRight className="h-4 w-4" strokeWidth={2} aria-hidden />}
+              </span>
+            </Button>
+          )}
+          {appendMode && onCancelAppend && !processing && (
+            <Button variant="secondary" onClick={onCancelAppend}>
+              {cancelAppendLabel}
+            </Button>
+          )}
+          {showStartProcessing && !processing && (
             <span className="text-xs text-ink-soft">
               {singlePdfQueued
                 ? '1 PDF'

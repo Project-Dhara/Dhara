@@ -90,16 +90,26 @@ export function ScrollToTopButton({ scrollRootRef }) {
 export function TableExpandPanel({ open, children }) {
   const [rendered, setRendered] = useState(open)
   const [expanded, setExpanded] = useState(open)
+  // Clip only while the row is collapsing/expanding. Keeping overflow-hidden
+  // after open finishes can permanently crop the table mid-row and hide the
+  // "+N more" control below it.
+  const [clipContent, setClipContent] = useState(!open)
 
   useEffect(() => {
     if (open) {
       setRendered(true)
+      setClipContent(true)
       const id = window.requestAnimationFrame(() => {
         window.requestAnimationFrame(() => setExpanded(true))
       })
-      return () => window.cancelAnimationFrame(id)
+      const release = window.setTimeout(() => setClipContent(false), 420)
+      return () => {
+        window.cancelAnimationFrame(id)
+        window.clearTimeout(release)
+      }
     }
     setExpanded(false)
+    setClipContent(true)
     const t = window.setTimeout(() => setRendered(false), 420)
     return () => window.clearTimeout(t)
   }, [open])
@@ -112,9 +122,9 @@ export function TableExpandPanel({ open, children }) {
         expanded ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'
       }`}
     >
-      <div className="min-h-0 overflow-hidden">
+      <div className={`min-h-0 min-w-0 ${clipContent ? 'overflow-hidden' : 'overflow-visible'}`}>
         <div
-          className={`origin-top transition-[opacity,transform] duration-[380ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
+          className={`min-w-0 origin-top transition-[opacity,transform] duration-[380ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
             expanded ? 'translate-y-0 opacity-100' : '-translate-y-1 opacity-0'
           }`}
         >
@@ -178,6 +188,49 @@ export function DeleteConfirmDialog({ count, onCancel, onConfirm, deleting }) {
 }
 
 
+export function LeaveProgressConfirmDialog({ onCancel, onConfirm }) {
+  const [mounted, setMounted] = useState(false)
+  useEffect(() => { setMounted(true) }, [])
+
+  if (!mounted) return null
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[1100] flex items-center justify-center bg-[rgba(16,64,63,0.52)] p-5"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="leave-preview-title"
+      aria-describedby="leave-preview-body"
+      onClick={onCancel}
+    >
+      <div
+        className="flex w-full max-w-[440px] flex-col gap-3.5 rounded-xl border border-line bg-white p-5 shadow-[0_16px_40px_rgba(16,64,63,0.18)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div id="leave-preview-title" className="text-[16px] font-bold text-ink">
+          Leave preview?
+        </div>
+        <p id="leave-preview-body" className="text-[13px] leading-snug text-ink-soft">
+          Your current progress will not be saved. Reviews, edits, and filters on this
+          preview will be lost if you continue to Files or upload another file.
+        </p>
+        <div className="flex items-center justify-end gap-2.5">
+          <Button variant="secondary" size="sm" onClick={onCancel}>Stay on preview</Button>
+          <Button
+            variant="primary"
+            size="sm"
+            className="!bg-[#c45c4a] hover:!bg-[#a84a3b]"
+            onClick={onConfirm}
+          >
+            Leave anyway
+          </Button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
+
 export function MergeConfirmDialog({ count, onCancel, onConfirm, merging }) {
   const [mounted, setMounted] = useState(false)
   useEffect(() => { setMounted(true) }, [])
@@ -208,6 +261,97 @@ export function MergeConfirmDialog({ count, onCancel, onConfirm, merging }) {
           <Button variant="secondary" size="sm" onClick={onCancel} disabled={merging}>Cancel</Button>
           <Button variant="primary" size="sm" loading={merging} onClick={onConfirm}>
             Merge
+          </Button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
+
+export function KeepSelectedConfirmDialog({
+  keepCount,
+  dropCount,
+  onCancel,
+  onConfirm,
+  keeping,
+}) {
+  const [mounted, setMounted] = useState(false)
+  useEffect(() => { setMounted(true) }, [])
+
+  if (!mounted) return null
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[1100] flex items-center justify-center bg-[rgba(16,64,63,0.52)] p-5"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="keep-tables-title"
+      aria-describedby="keep-tables-body"
+      onClick={onCancel}
+    >
+      <div
+        className="flex w-full max-w-[440px] flex-col gap-3.5 rounded-xl border border-line bg-white p-5 shadow-[0_16px_40px_rgba(16,64,63,0.18)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div id="keep-tables-title" className="text-[16px] font-bold text-ink">
+          Use {keepCount === 1 ? 'this table' : `${keepCount} tables`} for the pipeline?
+        </div>
+        <p id="keep-tables-body" className="text-[13px] leading-snug text-ink-soft">
+          All tables stay visible. Selected ones are highlighted and moved to the top.
+          {dropCount > 0
+            ? ` The other ${dropCount} table${dropCount === 1 ? '' : 's'} stay in the list but will not continue unless you add them later.`
+            : ' You can change this selection any time before Continue.'}
+        </p>
+        <div className="flex items-center justify-end gap-2.5">
+          <Button variant="secondary" size="sm" onClick={onCancel} disabled={keeping}>Cancel</Button>
+          <Button variant="primary" size="sm" loading={keeping} onClick={onConfirm}>
+            Use selected
+          </Button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
+
+export function ContinueAfterSelectionDialog({
+  count,
+  onCancel,
+  onConfirm,
+  continuing,
+}) {
+  const [mounted, setMounted] = useState(false)
+  useEffect(() => { setMounted(true) }, [])
+
+  if (!mounted) return null
+  const tableWord = count === 1 ? 'table' : 'tables'
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[1100] flex items-center justify-center bg-[rgba(16,64,63,0.52)] p-5"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="continue-selection-title"
+      aria-describedby="continue-selection-body"
+      onClick={onCancel}
+    >
+      <div
+        className="flex w-full max-w-[440px] flex-col gap-3.5 rounded-xl border border-line bg-white p-5 shadow-[0_16px_40px_rgba(16,64,63,0.18)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div id="continue-selection-title" className="text-[16px] font-bold text-ink">
+          Continue with {count} {tableWord}?
+        </div>
+        <p id="continue-selection-body" className="text-[13px] leading-snug text-ink-soft">
+          You selected {count} {tableWord}. Only {count === 1 ? 'this table' : 'these tables'} will
+          be considered in grouping and later steps. Unselected tables remain on this preview but
+          will not proceed.
+        </p>
+        <div className="flex items-center justify-end gap-2.5">
+          <Button variant="secondary" size="sm" onClick={onCancel} disabled={continuing}>Cancel</Button>
+          <Button variant="primary" size="sm" loading={continuing} onClick={onConfirm} className="inline-flex items-center gap-1.5">
+            Continue
           </Button>
         </div>
       </div>

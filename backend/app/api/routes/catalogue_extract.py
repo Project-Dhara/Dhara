@@ -23,6 +23,7 @@ from app.db.repositories import kyds as kyds_repo
 from app.db.repositories import pdf_jobs as pdf_jobs_repo
 from app.db.session import dbapi_connection, session_scope
 from app.services.catalogue.group_export import build_group_download_zip
+from app.storage.upload_archive import archive_upload_bytes, archive_upload_files
 from app.services.catalogue.query import (
     get_catalogue_group as query_catalogue_group,
     list_catalogue_datasets as query_catalogue_datasets,
@@ -61,6 +62,11 @@ from app.services.ingestion.wizard.original_sheet_export import extract_sheet_wi
 from app.services.ingestion.wizard.sql_extract import extract_tables_from_sql
 from app.services.ingestion.wizard.table_export import table_to_excel_bytes
 from app.services.metadata.table_id_title import _catalogue_table_title, _validate_tables
+from app.schemas.catalogue import (
+    FillGroupMetadataRequest,
+    SqlExtractRequest,
+    TableMetadataRequest,
+)
 
 router = APIRouter(tags=["Catalogue"])
 
@@ -68,11 +74,12 @@ router = APIRouter(tags=["Catalogue"])
 @router.post("/api/table-metadata")
 async def table_metadata(
     request: Request,
+    body: TableMetadataRequest,
     user_email: str = Depends(require_user_email),
     db: Session = Depends(get_db),
 ):
     """LLM-based semantic category extraction from a table's raw structure."""
-    data = await request.json()
+    data = body.model_dump()
     extractor = _extractor_for(request, user_email, db=db)
     try:
         categories = extractor.extract_category_metadata(
@@ -95,6 +102,8 @@ async def parse_concept_metadata_file(file: UploadFile = File(...), user_email: 
     if not file.filename.lower().endswith((".xlsx", ".xls", ".csv")):
         raise HTTPException(400, "Only .xlsx / .xls / .csv files are supported")
     content = await file.read()
+    # Side-effect only: archive original under data/excel_uploads or csv_uploads.
+    archive_upload_bytes(file.filename or "concept", content)
     try:
         concepts = await asyncio.to_thread(parse_concept_file, content, file.filename)
     except ValueError as e:
@@ -121,6 +130,8 @@ async def batch_extract(
             raise HTTPException(400, f"Only .xlsx files are supported ({f.filename})")
 
     contents = [(f.filename, await f.read()) for f in files]
+    # Side-effect only: archive original workbooks as uploaded (no conversion).
+    archive_upload_files(contents)
 
     def _attach_original_sheets(filename: str, content: bytes, tables: list):
         # One extraction+upload per unique sheet (several tables can share a
@@ -196,7 +207,10 @@ async def batch_extract(
 
 
 @router.post("/api/catalogue/sql-extract")
-async def sql_extract(request: Request, user_email: str = Depends(require_user_email)):
+async def sql_extract(
+    body: SqlExtractRequest,
+    user_email: str = Depends(require_user_email),
+):
     """Connect to a user-supplied Postgres database and return Excel-shaped
     tables for batch-match → review → publish.
 
@@ -208,30 +222,25 @@ async def sql_extract(request: Request, user_email: str = Depends(require_user_e
       title?, table_id?  (used only when query is provided)
       row_limit?, max_tables?
     """
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(400, "Expected a JSON body")
-    if not isinstance(body, dict):
-        raise HTTPException(400, "Expected a JSON object")
+    data = body.model_dump()
 
-    query = body.get("query")
+    query = data.get("query")
     query = str(query).strip() if query is not None and str(query).strip() else None
 
     def _run():
         return extract_tables_from_sql(
             query=query,
-            database_url=body.get("database_url"),
-            host=body.get("host"),
-            port=body.get("port"),
-            database=body.get("database"),
-            user=body.get("user"),
-            password=body.get("password"),
-            sslmode=body.get("sslmode"),
-            title=body.get("title"),
-            table_id=body.get("table_id"),
-            row_limit=body.get("row_limit") or None,
-            max_tables=body.get("max_tables") or None,
+            database_url=data.get("database_url"),
+            host=data.get("host"),
+            port=data.get("port"),
+            database=data.get("database"),
+            user=data.get("user"),
+            password=data.get("password"),
+            sslmode=data.get("sslmode"),
+            title=data.get("title"),
+            table_id=data.get("table_id"),
+            row_limit=data.get("row_limit") or None,
+            max_tables=data.get("max_tables") or None,
         )
 
     try:
@@ -270,9 +279,19 @@ async def sql_extract(request: Request, user_email: str = Depends(require_user_e
 @router.post("/api/catalogue/batch-match")
 async def batch_match(
     request: Request,
-    tables_json: str = Form(...),
-    metadata_files: list[UploadFile] = File(None),
-    dataset_files: list[UploadFile] = File(None),
+    tables_json: str = Form(
+        ...,
+        description=(
+            "JSON array of extracted table objects (same shape as batch-extract "
+            "/ sql-extract `tables`). Paste a JSON string in /docs."
+        ),
+    ),
+    metadata_files: list[UploadFile] = File(
+        None, description="Optional metadata workbooks (.xlsx) for matching"
+    ),
+    dataset_files: list[UploadFile] = File(
+        None, description="Optional original dataset workbooks"
+    ),
     user_email: str = Depends(require_user_email),
     db: Session = Depends(get_db),
 ):
@@ -297,6 +316,16 @@ async def batch_match(
                 raise HTTPException(400, f"Only .xlsx/.xls files are supported ({f.filename})")
             content = await f.read()
             metadata_payloads.append((f.filename, content))
+        archive_upload_files(metadata_payloads)
+
+    # Optional dataset workbooks (accepted for compatibility) — archive as-is.
+    if dataset_files:
+        for f in dataset_files:
+            if not f or not f.filename:
+                continue
+            content = await f.read()
+            if content:
+                archive_upload_bytes(f.filename, content)
 
     def _run():
         workbooks = []
@@ -321,6 +350,7 @@ async def batch_match(
 @router.post("/api/catalogue/fill-group-metadata")
 async def fill_group_metadata(
     request: Request,
+    body: FillGroupMetadataRequest,
     user_email: str = Depends(require_user_email),
     db: Session = Depends(get_db),
 ):
@@ -334,24 +364,19 @@ async def fill_group_metadata(
       dataset_files_b64? — optional { filename: base64 } map of workbook bytes
     """
     extractor = _extractor_for(request, user_email, db=db)
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(400, "Expected a JSON body")
-    if not isinstance(body, dict):
-        raise HTTPException(400, "Expected a JSON object")
+    data = body.model_dump()
 
-    groups = body.get("groups")
+    groups = data.get("groups")
     if not isinstance(groups, list):
         raise HTTPException(400, "groups must be a list")
 
-    standard = str(body.get("standard") or "nmds").lower()
+    standard = str(data.get("standard") or "nmds").lower()
     if standard not in ("nmds", "sdg"):
         standard = "nmds"
     use_sdg = standard == "sdg"
 
     dataset_payloads: dict = {}
-    raw_files = body.get("dataset_files_b64") or {}
+    raw_files = data.get("dataset_files_b64") or {}
     if isinstance(raw_files, dict):
         for filename, b64 in raw_files.items():
             if not filename or not b64:
@@ -361,6 +386,10 @@ async def fill_group_metadata(
             except Exception:
                 raise HTTPException(400, f"Invalid base64 for dataset file {filename}")
 
+    import threading
+
+    cancel_event = threading.Event()
+
     def _run():
         # Deep-ish copy so we don't mutate the request body unexpectedly if
         # the same object is reused; groups contain nested table dicts.
@@ -368,18 +397,51 @@ async def fill_group_metadata(
         with session_scope() as session:
             kyds_responses = kyds_repo.get_latest_responses(session, user_email)
         skipped, errors = _fill_empty_group_metadata(
-            filled, dataset_payloads, kyds_responses, extractor, standard=standard,
+            filled,
+            dataset_payloads,
+            kyds_responses,
+            extractor,
+            standard=standard,
+            cancel_check=cancel_event.is_set,
         )
         return filled, skipped, bool(kyds_responses), errors
 
+    async def _watch_disconnect():
+        # Cooperative cancel: asyncio.to_thread cannot kill the LLM mid-call,
+        # but we stop starting further groups once the client disconnects.
+        try:
+            while not cancel_event.is_set():
+                if await request.is_disconnected():
+                    cancel_event.set()
+                    return
+                await asyncio.sleep(0.4)
+        except Exception:
+            cancel_event.set()
+
+    watcher = asyncio.create_task(_watch_disconnect())
     try:
         filled_groups, skipped_no_key, has_kyds, autofill_errors = await asyncio.to_thread(_run)
     except ValueError as e:
         raise HTTPException(400, str(e))
     except Exception as e:
         raise HTTPException(500, f"Metadata fill error: {e}")
+    finally:
+        cancel_event.set()
+        watcher.cancel()
+        try:
+            await watcher
+        except asyncio.CancelledError:
+            pass
 
     fill_fields = SDG_METADATA_FIELDS if use_sdg else METADATA_FIELDS
+
+    waiting = any(
+        isinstance(err, dict) and (err.get("waiting") or err.get("code") == "waiting_for_file")
+        for err in (autofill_errors or [])
+    )
+    waiting_message = (
+        "waiting for the current file to finish" if waiting else None
+    )
 
     # Return a lightweight patch — not the full groups with embedded table
     # rows — so a single failed LLM call can't blow up the response and the
@@ -433,6 +495,74 @@ async def fill_group_metadata(
         "autofill_failed_count": len(autofill_errors),
         "autofill_filled_count": sum(1 for item in group_metadata if item["filled"]),
         "autofill_llm_filled_count": sum(1 for item in group_metadata if item["llm_filled"]),
+        "autofill_waiting": waiting,
+        "autofill_waiting_message": waiting_message,
     }
 
+
+@router.post("/api/catalogue/warm-llm")
+async def warm_llm(
+    request: Request,
+    user_email: str = Depends(require_user_email),
+    db: Session = Depends(get_db),
+):
+    """Optional 1-token ping so a self-hosted model loads while the steward reads.
+
+    No-op unless ``DHARA_METADATA_WARMUP`` is on. Skips when a PDF/NCO job is
+    running or available RAM looks tight. Does not change autofill outputs.
+    """
+    import time
+
+    from app.services.classification.nco_match_jobs import read_worker_status
+    from app.services.llm_prompts import _available_ram_mb
+    from app.services.metadata.metadata_fill import (
+        _WARMUP_MIN_AVAILABLE_RAM_MB,
+        _env_flag_on,
+        mark_metadata_warmed,
+        recently_warmed,
+    )
+
+    if not _env_flag_on("DHARA_METADATA_WARMUP"):
+        return {"ok": True, "warmed": False, "skipped": "disabled"}
+
+    if recently_warmed():
+        return {"ok": True, "warmed": False, "skipped": "recently_warmed"}
+
+    status = read_worker_status()
+    state = str(status.get("state") or "")
+    if status.get("fresh") and (state.startswith("busy:pdf") or state.startswith("busy:nco")):
+        return {
+            "ok": True,
+            "warmed": False,
+            "skipped": "busy",
+            "message": "waiting for the current file to finish",
+        }
+
+    avail = _available_ram_mb()
+    if avail is not None and avail < _WARMUP_MIN_AVAILABLE_RAM_MB:
+        return {
+            "ok": True,
+            "warmed": False,
+            "skipped": "low_ram",
+            "available_ram_mb": avail,
+        }
+
+    extractor = _extractor_for(request, user_email, db=db)
+    if extractor.skip_llm or not getattr(extractor, "_self_hosted", False):
+        return {"ok": True, "warmed": False, "skipped": "not_self_hosted"}
+
+    def _ping():
+        extractor._complete(
+            "ping",
+            1,
+            temperature=0.0,
+            deadline_monotonic=time.monotonic() + 60.0,
+        )
+
+    try:
+        await asyncio.to_thread(_ping)
+    except Exception as e:
+        return {"ok": False, "warmed": False, "error": str(e).strip() or e.__class__.__name__}
+    mark_metadata_warmed()
+    return {"ok": True, "warmed": True, "available_ram_mb": avail}
 

@@ -35,6 +35,8 @@ for a human to review before anything is pushed.
 import re
 from typing import Dict, Optional
 
+from app.services.classification.title_places import _norm_space
+
 ROMAN_TO_INT = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7, "VIII": 8, "IX": 9, "X": 10}
 
 
@@ -103,12 +105,30 @@ def _distinguishing_word(description: str, others: list) -> str:
     return None
 
 
+_MARRIAGE_REPORT_PREFIX = "act wise marriage registration report"
+
+
+def _strip_marriage_report_place_suffix(title: str) -> str:
+    """Collapse ``Report - District`` marriage banners to the shared report title."""
+    raw = _norm_space(title or "")
+    if not raw:
+        return raw
+    parts = [p.strip() for p in re.split(r"\s+[—–-]\s+", raw) if p.strip()]
+    if len(parts) < 2:
+        return raw
+    head = _norm_space(" - ".join(parts[:-1]))
+    if not head.lower().startswith(_MARRIAGE_REPORT_PREFIX):
+        return raw
+    return head
+
+
 def _base_title(title: str) -> str:
     """Strips a trailing parenthetical qualifier, e.g. "INFANT DEATHS BY ...
     (URBAN)" -> "INFANT DEATHS BY ...", so an urban/rural (or similar) split
     of the same table collapses to one base title. Ported from the
     notebook's Stage 3 `auto_group_tables`."""
     base = re.sub(r"\s*\([^)]*\)\s*$", "", title or "").strip()
+    base = _strip_marriage_report_place_suffix(base)
     base = re.sub(r"\s+", " ", base).upper()
     return base or (title or "").strip().upper()
 
@@ -196,8 +216,11 @@ def _groups_without_metadata(
 ) -> dict:
     """Propose catalogue groups when no metadata workbook was uploaded.
 
-    Uses the shared PDF title / SDG grouping rules (``pdf_grouping``) so
-    Excel, SQL, and PDF all bucket tables the same way after preview.
+    Spreadsheet uploads (xlsx/xls): one catalogue release per source workbook so
+    Catalogue Download ZIPs every sheet table from that publish — not one
+    singleton release per side-by-side panel.
+
+    PDF / SQL: shared title / SDG grouping (``pdf_grouping``).
     Lazy-import avoids a circular import with ``pdf_grouping``.
 
     ``api_key`` is the steward's Settings key (decrypted server-side from
@@ -217,6 +240,56 @@ def _groups_without_metadata(
         if st in ("pdf", "sql", "xlsx", "xls"):
             source_type = "xlsx" if st == "xls" else st
         default_source = first.get("source_file") or first.get("filename") or default_source
+
+    # Excel/CSV workbooks: keep all extracted tables in one release per file.
+    if source_type in ("xlsx", "xls", "csv") and extracted_tables:
+        by_file: Dict[str, list] = {}
+        for t in extracted_tables:
+            key = str(
+                (t or {}).get("source_file")
+                or (t or {}).get("filename")
+                or default_source
+            ).strip() or str(default_source)
+            by_file.setdefault(key, []).append(t)
+        empty_meta = {
+            "title": "", "product": "", "category": "", "geography": "",
+            "frequency": "", "time_period": "", "data_source": "", "description": "",
+            "last_updated": "", "future_release": "", "key_statistics": "", "remarks": "",
+        }
+        from pathlib import Path as _Path
+
+        out_groups = []
+        for wi, (fname, tables) in enumerate(by_file.items()):
+            stem = _Path(str(fname)).stem or f"Workbook {wi + 1}"
+            members = []
+            for t in tables:
+                table = dict(t or {})
+                uid = table.get("_uid") or table.get("id") or table.get("table_id")
+                table["_uid"] = uid
+                table.setdefault("source_type", source_type)
+                table.setdefault("source_file", fname)
+                members.append({
+                    "table": table,
+                    "inventory_item": None,
+                    "confidence": "workbook",
+                })
+            meta = dict(empty_meta)
+            meta["title"] = stem
+            out_groups.append({
+                "workbook_index": wi,
+                "file_name": fname,
+                "metadata": meta,
+                "concepts": [],
+                "classifications": {},
+                "matched_tables": members,
+            })
+        return {
+            "groups": out_groups,
+            "unmatched_tables": [],
+            "unmatched_inventory": [],
+            "method": "workbook",
+            "suggested_merges": [],
+        }
 
     key = (api_key or "").strip() or None
     proposal = propose_groups_from_table_dicts(extracted_tables, api_key=key)

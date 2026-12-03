@@ -12,19 +12,21 @@ DHARA runs as:
 
 | Goal | Guide |
 |------|--------|
-| Laptop / datacenter / air-gapped VM | [On-prem](./on-prem.md) |
+| **Windows PC — clickable desktop app** (beginners) | [Windows desktop setup](./desktop-windows.md) |
+| Laptop / datacenter / air-gapped VM (Docker Compose) | [On-prem](./on-prem.md) |
 | GCP Cloud Run, Render, managed DB | [Cloud](./cloud.md) |
 | Env vars and secrets | [Configuration](./configuration.md) |
 
 ## Topology options
 
-### A. Three containers (dev / on-prem)
+### A. Three containers (on-prem)
 
 ```text
 postgres (:5432) · backend (:8000) · frontend (:80 → 3000)
 ```
 
-`make up` / `docker compose up -d --build`
+`make up` / `docker compose up -d --build`  
+Frontend image: `npm run build` then `npm run start` (not `next dev`).
 
 ### B. Combined app image (prod-shaped)
 

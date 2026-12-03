@@ -1,5 +1,4 @@
 """Unified file upload → data ingestion → extraction job (PDF, Excel, CSV)."""
-import asyncio
 import json
 import uuid
 from typing import List, Optional
@@ -8,15 +7,21 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Uplo
 
 from app.api.dependencies import CurrentUser
 from app.core.permissions import MUTATING_ROLES, require_roles
+from app.services.ingestion.legacy_xls import LegacyXlsError, normalize_excel_upload
 from app.services.ingestion.utils.source_type import resolve_source_type
+from app.services.jobs.enqueue import (
+    dispatch_batch_resume,
+    dispatch_extraction,
+    dispatch_upload_batch,
+)
+from app.services.jobs.ram_gate import ensure_enough_ram_for_pdf
+from app.storage.upload_archive import archive_upload_bytes, archive_upload_files
 from app.workers.extraction_jobs import (
     _get_pdf_job,
     _pdf_job_public,
     _pdf_jobs_lock,
-    _run_extraction_job,
-    queue_extraction_job,
 )
-from app.workers.upload_batches import queue_upload_batch, retry_batch_file, run_upload_batch
+from app.workers.upload_batches import append_files_to_batch, retry_batch_file
 
 
 def _parse_dataset_id_config_form(raw: Optional[str]) -> Optional[dict]:
@@ -31,7 +36,7 @@ def _parse_dataset_id_config_form(raw: Optional[str]) -> Optional[dict]:
 router = APIRouter(tags=["Upload"])
 
 MAX_BATCH_FILES = 20
-MAX_BATCH_BYTES = 80 * 1024 * 1024
+MAX_BATCH_BYTES = 200 * 1024 * 1024  # 200 MB total per batch
 
 
 @router.post("/api/upload")
@@ -56,17 +61,21 @@ async def unified_upload(
     if not content:
         raise HTTPException(400, "Uploaded file is empty")
 
-    if source_type == "excel" and filename.lower().endswith(".xls"):
-        raise HTTPException(
-            400,
-            "Legacy .xls is not supported. Re-save the file as .xlsx.",
-        )
+    try:
+        filename, content = normalize_excel_upload(filename, content)
+    except LegacyXlsError as e:
+        raise HTTPException(400, str(e)) from e
+
+    if source_type == "pdf":
+        ensure_enough_ram_for_pdf()
+
+    # Side-effect only: type-split archive under data/{pdf,excel,csv}_uploads/.
+    archive_upload_bytes(filename, content)
 
     job_id = uuid.uuid4().hex
     id_cfg = _parse_dataset_id_config_form(dataset_id_config)
 
-    # Worker decrypts the caller's stored llm_api_keys row at run time.
-    queue_extraction_job(
+    return dispatch_extraction(
         job_id=job_id,
         filename=filename,
         user_email=user.email,
@@ -76,11 +85,6 @@ async def unified_upload(
         user_id=str(user.id),
         dataset_id_config=id_cfg,
     )
-
-    asyncio.create_task(
-        asyncio.to_thread(_run_extraction_job, job_id, content, source_type)
-    )
-    return {"job_id": job_id, "source_type": source_type}
 
 
 def _job_visible_to(job, user: CurrentUser) -> bool:
@@ -112,19 +116,23 @@ async def upload_batch(
             source_type = resolve_source_type(filename, None)
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
-        if source_type == "excel" and filename.lower().endswith(".xls"):
-            raise HTTPException(400, "Legacy .xls is not supported. Re-save as .xlsx.")
         content = await upload.read()
         if not content:
             raise HTTPException(400, f"{filename} is empty")
+        try:
+            filename, content = normalize_excel_upload(filename, content)
+        except LegacyXlsError as e:
+            raise HTTPException(400, str(e)) from e
         total += len(content)
         if total > MAX_BATCH_BYTES:
             raise HTTPException(400, "Total upload size exceeds batch limit")
         prepared.append((filename, source_type, content))
 
+    archive_upload_files(prepared)
+
     batch_id = uuid.uuid4().hex
     id_cfg = _parse_dataset_id_config_form(dataset_id_config)
-    queue_upload_batch(
+    return dispatch_upload_batch(
         batch_id=batch_id,
         user_email=user.email,
         organisation_id=str(user.organisation_id),
@@ -132,8 +140,6 @@ async def upload_batch(
         files=prepared,
         dataset_id_config=id_cfg,
     )
-    asyncio.create_task(asyncio.to_thread(run_upload_batch, batch_id))
-    return {"batch_id": batch_id, "job_id": batch_id, "file_count": len(prepared)}
 
 
 @router.get("/api/upload/batches/{batch_id}")
@@ -143,6 +149,72 @@ async def upload_batch_status(batch_id: str, user: CurrentUser = Depends(require
         if not _job_visible_to(job, user):
             raise HTTPException(404, "Batch not found")
         return _pdf_job_public(job)
+
+
+@router.post("/api/upload/batches/{batch_id}/files")
+async def upload_batch_append_files(
+    batch_id: str,
+    files: List[UploadFile] = File(...),
+    dataset_id_config: Optional[str] = Form(None),
+    user: CurrentUser = Depends(require_roles(*MUTATING_ROLES)),
+):
+    """Append files to an existing extract job; prior tables are kept and re-merged."""
+    with _pdf_jobs_lock:
+        job = _get_pdf_job(batch_id)
+        if not _job_visible_to(job, user):
+            raise HTTPException(404, "Batch not found")
+
+    if not files:
+        raise HTTPException(400, "At least one file is required")
+    if len(files) > MAX_BATCH_FILES:
+        raise HTTPException(400, f"At most {MAX_BATCH_FILES} files per batch")
+
+    prepared = []
+    total = 0
+    for upload in files:
+        filename = upload.filename or "upload"
+        try:
+            source_type = resolve_source_type(filename, None)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        content = await upload.read()
+        if not content:
+            raise HTTPException(400, f"{filename} is empty")
+        try:
+            filename, content = normalize_excel_upload(filename, content)
+        except LegacyXlsError as e:
+            raise HTTPException(400, str(e)) from e
+        total += len(content)
+        if total > MAX_BATCH_BYTES:
+            raise HTTPException(400, "Total upload size exceeds batch limit")
+        prepared.append((filename, source_type, content))
+
+    archive_upload_files(prepared)
+
+    id_cfg = _parse_dataset_id_config_form(dataset_id_config)
+    try:
+        info = append_files_to_batch(
+            batch_id,
+            prepared,
+            user_email=user.email,
+            organisation_id=str(user.organisation_id),
+            user_id=str(user.id),
+            dataset_id_config=id_cfg,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+    # In-flight single-file jobs park appends until extract finishes — do not
+    # re-queue the parent or the running worker will be interrupted.
+    if not info.get("deferred"):
+        dispatch_batch_resume(batch_id)
+    return {
+        "batch_id": batch_id,
+        "job_id": batch_id,
+        "added": info.get("added", len(prepared)),
+        "file_count": info.get("file_count"),
+        "deferred": bool(info.get("deferred")),
+    }
 
 
 @router.post("/api/upload/batches/{batch_id}/retry")
@@ -159,4 +231,5 @@ async def upload_batch_retry(
         retry_batch_file(batch_id, file_job_id.strip())
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
+    dispatch_batch_resume(batch_id)
     return {"ok": True, "batch_id": batch_id, "file_job_id": file_job_id}

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -12,31 +13,95 @@ import openai
 import pandas as pd
 import pymupdf
 
+from app.services.extraction.pdf.confidence_validation.confidence_split import df_to_text
+from app.services.extraction.pdf.confidence_validation.stamp import _stamp_llm_metadata
+from app.services.extraction.pdf.utils.pymupdf import (
+    dedupe_candidates_by_bbox,
+    log,
+)
+from app.services.llm_client import make_openai_client, resolve_chat_model
 from app.services.llm_prompts import (
     BATCH_SIZE,
     BATCH_VALIDATION_MAX_TOKENS_CAP,
+    LLM_PROMPT_MAX_ROWS,
     LLM_VALIDATION_TEMPERATURE,
     MAX_TOKENS_PER_PAGE,
-    OPENAI_MODEL,
     OPENAI_WORKERS,
     PDF_VALIDATION_RAW_TEXT_CHARS,
     RAW_TEXT_CHARS_PER_PAGE_BATCHED,
     SINGLE_PAGE_MAX_TOKENS,
     pdf_batch_validation_user_prompt,
     pdf_single_page_validation_user_prompt,
-)
-from app.services.extraction.pdf.confidence_validation.confidence_split import df_to_text
-from app.services.extraction.pdf.confidence_validation.stamp import _stamp_llm_metadata
-from app.services.extraction.pdf.utils.pymupdf import (
-    _distinct_ruled_candidates,
-    dedupe_candidates_by_bbox,
-    log,
+    resolve_openai_workers,
 )
 
+# Cap in-flight LLM HTTP calls across all files in a batch (quality unchanged;
+# only limits parallel API fan-out when two extracts validate together).
+_llm_api_sem_lock = threading.Lock()
+_llm_api_sem: Optional[threading.BoundedSemaphore] = None
+
+
+def _llm_api_semaphore() -> threading.BoundedSemaphore:
+    global _llm_api_sem
+    with _llm_api_sem_lock:
+        if _llm_api_sem is None:
+            n = max(1, resolve_openai_workers())
+            _llm_api_sem = threading.BoundedSemaphore(n)
+        return _llm_api_sem
+
+
+
+def _prompt_candidates(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Lean candidate set for LLM prompts without dropping distinct tables.
+
+    Prefer one grid per physical region (bbox-deduped). Prefer ruled hits when
+    present — whitespace clones mainly inflate tokens without changing output
+    once stamp/alignment re-grounds on the ruled DF.
+
+    After bbox-dedupe, ruled filtering alone is enough — a second dedupe over
+    the ruled subset was redundant (no overlapping clones remain).
+    """
+    deduped = dedupe_candidates_by_bbox(list(candidates or []))
+    ruled = [
+        c for c in deduped
+        if str(c.get("method") or "") in ("pymupdf_lines_strict", "pymupdf_lines")
+        and c.get("df") is not None
+        and not getattr(c["df"], "empty", True)
+    ]
+    return ruled if ruled else deduped
+
+
+def _stamp_safe(
+    page_result: Dict[str, Any],
+    page_num: int,
+    candidates: Optional[List[Dict[str, Any]]],
+    page_text: str,
+) -> Dict[str, Any]:
+    """Stamp LLM output; on stamp failure keep the raw LLM tables (don't drop)."""
+    try:
+        return _stamp_llm_metadata(page_result, page_num, candidates, page_text)
+    except Exception as e:
+        log(f"  page {page_num}: stamp failed ({e}); keeping unstamped LLM tables")
+        out = dict(page_result or {"tables": []})
+        for t in out.get("tables") or []:
+            if isinstance(t, dict):
+                t.setdefault("page", page_num)
+                t.setdefault("semantic_status", "classified")
+                t.setdefault(
+                    "extraction",
+                    {"method": "pymupdf+llm", "confidence": "llm_validated_unstamped"},
+                )
+        return out
+
+
 def build_validation_prompt(page_num: int, candidates: List[Dict[str, Any]], text: str) -> str:
-    candidates = dedupe_candidates_by_bbox(candidates)
-    ruled_n = len(_distinct_ruled_candidates(candidates))
-    sections = [f"--- {t['method']}, table {i + 1} ---\n{df_to_text(t['df'])}" for i, t in enumerate(candidates)]
+    candidates = _prompt_candidates(candidates)
+    # _prompt_candidates already returns ruled-only (or the deduped set).
+    ruled_n = len(candidates)
+    sections = [
+        f"--- {t['method']}, table {i + 1} ---\n{df_to_text(t['df'], max_rows=LLM_PROMPT_MAX_ROWS)}"
+        for i, t in enumerate(candidates)
+    ]
     count_hint = (
         f"Ruled-border detectors found {ruled_n} distinct table region(s) on this page. "
         f"Return exactly {ruled_n} object(s) in \"tables\" unless the raw text clearly shows otherwise.\n\n"
@@ -55,13 +120,14 @@ def build_validation_prompt(page_num: int, candidates: List[Dict[str, Any]], tex
 
 def validate_page(client: openai.OpenAI, page_num: int, candidates: List[Dict[str, Any]], text: str) -> Dict[str, Any]:
     prompt = build_validation_prompt(page_num, candidates, text)
-    resp = client.chat.completions.create(
-        model=OPENAI_MODEL,
-        response_format={"type": "json_object"},
-        messages=[{"role": "user", "content": prompt}],
-        max_tokens=SINGLE_PAGE_MAX_TOKENS,
-        temperature=LLM_VALIDATION_TEMPERATURE,
-    )
+    with _llm_api_semaphore():
+        resp = client.chat.completions.create(
+            model=resolve_chat_model(),
+            response_format={"type": "json_object"},
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=SINGLE_PAGE_MAX_TOKENS,
+            temperature=LLM_VALIDATION_TEMPERATURE,
+        )
     text_out = resp.choices[0].message.content
     try:
         return json.loads(text_out)
@@ -76,7 +142,7 @@ def validate_all_pages(pages_grouped: Dict[int, List[Dict[str, Any]]], page_text
     key = (api_key or "").strip()
     if not key:
         return {}
-    client = openai.OpenAI(api_key=key)
+    client = make_openai_client(key)
     validated: Dict[int, Dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=n_workers) as pool:
         futures = {
@@ -92,7 +158,12 @@ def validate_all_pages(pages_grouped: Dict[int, List[Dict[str, Any]]], page_text
             except Exception as e:
                 log(f"  page {page_num}: validation failed ({e})")
                 continue
-            validated[page_num] = result
+            validated[page_num] = _stamp_safe(
+                result,
+                page_num,
+                pages_grouped.get(page_num),
+                page_text.get(page_num, ""),
+            )
             if done % 20 == 0 or done == len(futures):
                 log(f"  validated {done}/{len(futures)} pages")
     return validated
@@ -104,9 +175,13 @@ def build_batch_validation_prompt(pages: List[int], pages_grouped: Dict[int, Lis
                                    page_text: Dict[int, str]) -> str:
     page_sections = []
     for page_num in pages:
-        candidates = dedupe_candidates_by_bbox(pages_grouped.get(page_num, []))
-        ruled_n = len(_distinct_ruled_candidates(candidates))
-        sections = [f"  --- {t['method']}, table {i + 1} ---\n{df_to_text(t['df'], max_rows=40)}" for i, t in enumerate(candidates)]
+        candidates = _prompt_candidates(pages_grouped.get(page_num, []))
+        ruled_n = len(candidates)
+        sections = [
+            f"  --- {t['method']}, table {i + 1} ---\n"
+            f"{df_to_text(t['df'], max_rows=LLM_PROMPT_MAX_ROWS)}"
+            for i, t in enumerate(candidates)
+        ]
         text = page_text.get(page_num, "")[:RAW_TEXT_CHARS_PER_PAGE_BATCHED]
         count_hint = (
             f"\nRuled-border detectors found {ruled_n} distinct table region(s). "
@@ -132,15 +207,16 @@ def build_batch_validation_prompt(pages: List[int], pages_grouped: Dict[int, Lis
 def validate_batch(client: openai.OpenAI, pages: List[int], pages_grouped: Dict[int, List[Dict[str, Any]]],
                     page_text: Dict[int, str]) -> Dict[int, Dict[str, Any]]:
     prompt = build_batch_validation_prompt(pages, pages_grouped, page_text)
-    resp = client.chat.completions.create(
-        model=OPENAI_MODEL,
-        response_format={"type": "json_object"},
-        messages=[{"role": "user", "content": prompt}],
-        max_tokens=min(
-            BATCH_VALIDATION_MAX_TOKENS_CAP, MAX_TOKENS_PER_PAGE * len(pages)
-        ),
-        temperature=LLM_VALIDATION_TEMPERATURE,
-    )
+    with _llm_api_semaphore():
+        resp = client.chat.completions.create(
+            model=resolve_chat_model(),
+            response_format={"type": "json_object"},
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=min(
+                BATCH_VALIDATION_MAX_TOKENS_CAP, MAX_TOKENS_PER_PAGE * len(pages)
+            ),
+            temperature=LLM_VALIDATION_TEMPERATURE,
+        )
     text_out = resp.choices[0].message.content
     try:
         parsed = json.loads(text_out)
@@ -149,11 +225,9 @@ def validate_batch(client: openai.OpenAI, pages: List[int], pages_grouped: Dict[
         parsed = json.loads(cleaned)
 
     by_page = parsed.get("pages", {})
-    # ADDED: pass per-page pymupdf candidates + page text into stamp so
-    # ungrounded Direction columns can be stripped and alignment guard can
-    # fall back when the LLM grid is shifted.
+    # Stamp per page so one bad candidate DF cannot discard the whole batch.
     return {
-        p: _stamp_llm_metadata(
+        p: _stamp_safe(
             by_page.get(str(p), {"tables": []}),
             p,
             pages_grouped.get(p),
@@ -163,6 +237,39 @@ def validate_batch(client: openai.OpenAI, pages: List[int], pages_grouped: Dict[
     }
 
 
+def _fallback_validate_pages(
+    client: openai.OpenAI,
+    pages: List[int],
+    pages_grouped: Dict[int, List[Dict[str, Any]]],
+    page_text: Dict[int, str],
+    n_workers: int,
+) -> Dict[int, Dict[str, Any]]:
+    """Per-page LLM retry after a batch API failure — parallel, not sequential."""
+    out: Dict[int, Dict[str, Any]] = {}
+    workers = max(1, min(n_workers, len(pages)))
+
+    def _one(page_num: int) -> Tuple[int, Optional[Dict[str, Any]]]:
+        try:
+            result_single = validate_page(
+                client, page_num, pages_grouped[page_num], page_text.get(page_num, "")
+            )
+            return page_num, _stamp_safe(
+                result_single,
+                page_num,
+                pages_grouped.get(page_num),
+                page_text.get(page_num, ""),
+            )
+        except Exception as e2:
+            log(f"    page {page_num}: per-page fallback also failed ({e2})")
+            return page_num, None
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for page_num, result in pool.map(_one, pages):
+            if result is not None:
+                out[page_num] = result
+    return out
+
+
 def validate_all_pages_batched(pages_grouped: Dict[int, List[Dict[str, Any]]], page_text: Dict[int, str],
                                 batch_size: int = BATCH_SIZE, n_workers: int = OPENAI_WORKERS,
                                 progress_cb: Optional[Callable[[int, int], None]] = None,
@@ -170,7 +277,7 @@ def validate_all_pages_batched(pages_grouped: Dict[int, List[Dict[str, Any]]], p
     key = (api_key or "").strip()
     if not key:
         return {}
-    client = openai.OpenAI(api_key=key)
+    client = make_openai_client(key)
     all_pages = list(pages_grouped.keys())
     batches = [all_pages[i:i + batch_size] for i in range(0, len(all_pages), batch_size)]
 
@@ -184,18 +291,11 @@ def validate_all_pages_batched(pages_grouped: Dict[int, List[Dict[str, Any]]], p
                 result = future.result()
             except Exception as e:
                 log(f"  batch {batch[0]}-{batch[-1]} failed, falling back to per-page ({e})")
-                for page_num in batch:
-                    try:
-                        result_single = validate_page(client, page_num, pages_grouped[page_num], page_text.get(page_num, ""))
-                        # ADDED: pass candidates + page text for Direction strip / alignment guard.
-                        validated[page_num] = _stamp_llm_metadata(
-                            result_single,
-                            page_num,
-                            pages_grouped.get(page_num),
-                            page_text.get(page_num, ""),
-                        )
-                    except Exception as e2:
-                        log(f"    page {page_num}: per-page fallback also failed ({e2})")
+                validated.update(
+                    _fallback_validate_pages(
+                        client, batch, pages_grouped, page_text, n_workers
+                    )
+                )
                 done_pages += len(batch)
                 log(f"  validated {done_pages}/{len(all_pages)} pages")
                 if progress_cb:

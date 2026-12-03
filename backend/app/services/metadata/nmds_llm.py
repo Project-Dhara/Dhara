@@ -3,33 +3,61 @@
 from __future__ import annotations
 
 import json
+import os
 import re
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Optional
 
+from app.services.llm_client import DEFAULT_SELF_HOSTED_MODEL
 from app.services.metadata.excel_facts import (
+    prepare_kyds_for_compact_llm,
     prepare_kyds_for_llm,
+    shrink_facts_for_compact_llm,
 )
 
-def generate_metadata_with_llm(
-    excel_facts: Dict[str, Any],
-    *,
-    kyds: Dict[str, Any],
-    complete_fn: Callable[[str, int], str],
-) -> str:
-    """
-    Populate catalogue metadata fields using both the programmatically-derived
-    Excel facts and the human-provided KYDS form responses (kyds_responses).
+METADATA_FIELDS = [
+    "title", "product", "category", "geography", "frequency", "time_period",
+    "data_source", "description", "last_updated", "future_release",
+    "key_statistics", "remarks",
+]
 
-    `complete_fn(prompt, max_tokens)` performs the actual LLM call -- pass
-    `TableExtractor(api_key=..., provider=...)._complete`, built from the
-    caller's own Settings key, so this routes through whichever provider the
-    user configured instead of a fixed OpenAI env-var key.
+METADATA_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        field: {"type": ["string", "null"]} for field in METADATA_FIELDS
+    },
+    "required": list(METADATA_FIELDS),
+    "additionalProperties": False,
+}
 
-    Only a trimmed subset of KYDS relevant to metadata generation is sent to the
-    LLM (see prepare_kyds_for_llm), to save tokens. The full KYDS object should
-    still be persisted as-is elsewhere (e.g. Postgres).
-    """
-    system_prompt = """You are a metadata-generation assistant for a data catalogue.
+METADATA_RESPONSE_FORMAT: Dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "catalogue_metadata",
+        "strict": True,
+        "schema": METADATA_JSON_SCHEMA,
+    },
+}
+
+# Compact CPU path: LLM only writes long prose; structural fields are prefilled.
+COMPACT_PROSE_FIELDS = ("description", "key_statistics", "remarks")
+
+COMPACT_INSTRUCTIONS = """You write three catalogue fields using ONLY the data above.
+If a value is not clearly supported by the data, use null. Never invent facts or numbers.
+
+Return ONE JSON object with exactly these keys:
+description, key_statistics, remarks
+
+Rules (keep every value short):
+- description: 1-2 sentences, max 40 words. Topic, geography, period, main measures. No sample rows, no lists, no figures.
+- key_statistics: 2-3 short plain sentences with headline figures from the data. Plain text, not JSON.
+- remarks: one short sentence about coverage or caveats.
+
+Example (different data, for format only):
+{"description": "Annual rainfall by district for 2022, split by rural and urban areas.", "key_statistics": "Highest rainfall: 1,240 mm. Lowest: 310 mm.", "remarks": "Figures follow the source tables."}
+
+Return only the JSON object."""
+
+_FULL_SYSTEM_PROMPT = """You are a metadata-generation assistant for a data catalogue.
 
 Generate the following metadata fields using the provided `excel_facts` and `dataset_context` (KYDS):
 
@@ -39,39 +67,159 @@ Rules:
 
 * Use Excel / source-table facts as the primary source for information about the actual data.
 * Use KYDS context to understand the dataset's purpose, collection method, granularity, frequency, format, and notes.
-* Do not invent or guess information. If a value cannot be determined, return `null`.
-* Prefer explicit evidence in the facts over inference.
-* Do not contradict explicit KYDS information.
-* Generate concise, catalogue-ready values.
-* `key_statistics` MUST be a short plain-text summary for catalogue display
-  (2–6 bullets or short sentences). Highlight a few headline figures only
-  (e.g. top categories, weights, notable highs/lows, or period-end values).
-  Do NOT return JSON, do NOT return an array/object of table rows, and do NOT
-  dump `sample_rows` or full month-by-month grids into this field.
+* Prefer explicit evidence in the facts over inference. Do not contradict explicit KYDS information.
+* Generate concise, catalogue-ready values. Stewards must not be left with blank core fields.
+* REQUIRED whenever table/Excel facts or KYDS give any usable signal (do NOT return null for these):
+  - `product` — the dataset/product the source represents (not a file format). Use title /
+    KYDS dataset_name / sheet context when needed.
+  - `description` — the catalogue AI summary. Write 1–2 short sentences (about 40–70 words,
+    never more than ~80 words). State what the release covers using ONLY:
+    group/table titles, product/category, geography, frequency, time period, and the main
+    measures implied by column names. Be crisp and precise — no filler, no marketing tone.
+    FORBIDDEN in `description`: sample cell values, row dumps, JSON/markdown tables,
+    bullet lists, key:value grids, OCR noise, filenames, or inventing figures not in the
+    metadata fields. Put figures in `key_statistics` instead. Never leave blank when a
+    table title or columns exist.
+  - `key_statistics` — short plain-text summary for catalogue display (2–6 bullets or short
+    sentences). Highlight a few headline figures from sample_rows / periods only.
+    Do NOT return JSON, do NOT return an array/object of table rows, and do NOT dump
+    full month-by-month grids into this field.
+  - `remarks` — caveats, coverage notes, or KYDS notes. If nothing specific is available,
+    write one short neutral note (e.g. definitions and coverage follow the source tables).
+* Other fields (`category`, `geography`, `frequency`, `time_period`) should be filled when
+  evidence supports them; otherwise null is allowed.
+* `geography` is the geographic coverage of the table, written once:
+  - Name each distinct place (Delhi Cantt, MCD, NDMC) and area type (Urban, Rural) a single time.
+  - Use normal case for words (Urban, not both URBAN and Urban). Keep short agency acronyms (MCD, NDMC).
+  - Do not repeat a column header or level label as a place (Region, Geography, District, State, Area, Zone).
+  - If a cell lists several places separated by commas, treat that as one set of places.
+    Do not emit that same set again in another order.
+  - Do not paste every raw cell. A short coverage line is enough, e.g. "Urban, Rural, Delhi Cantt, MCD, NDMC".
 * `last_updated` and `future_release` must be `null` unless explicitly supported by the inputs.
-* `product` should identify the dataset/product represented by the source, not the file format.
-* For `data_source`, prefer KYDS `department` (`dataset_context.department`) — the holding department/ministry. Never use a workbook filename, sheet name, table id, path-like string, or other Excel file evidence for `data_source`. Different groups may have different agency Sources when supported by the inputs, but filename is never a valid Source.
-* `remarks` should contain relevant caveats, limitations, or contextual notes supported by the inputs.
-* When `excel_facts.source_kind` is `"tables"` (e.g. SQL extract), treat table titles, column names, and sample rows as the workbook evidence.
+* For `data_source`, prefer KYDS `department` (`dataset_context.department`) — the holding
+  department/ministry. Never use a workbook filename, sheet name, table id, path-like string,
+  or other Excel file evidence for `data_source`. Different groups may have different agency
+  Sources when supported by the inputs, but filename is never a valid Source.
+* When `excel_facts.source_kind` is `"tables"` (e.g. SQL / PDF extract), treat table titles,
+  column names, and sample rows as the workbook evidence.
 
 Return ONLY a single valid JSON object for the fields listed above.
 Do not wrap it in markdown fences. Do not add commentary before or after the JSON.
 Use double quotes for all keys and string values. Use null (not None) for unknown fields.
 Escape any double quotes that appear inside string values.
-"""  # TODO: prompt to be added
+"""
+
+# Tiny local tags that need the compact prompt (beyond exact gemma3:1b).
+_SMALL_MODEL_MARKERS = (
+    ":1b",
+    "1b-",
+    "1b_",
+    "gemma3:1b",
+    "llama3.2:1b",
+    "tinyllama",
+    "qwen2.5:0.5b",
+    "qwen2.5:1.5b",
+)
+
+
+def metadata_compact_override() -> Optional[bool]:
+    """DHARA_METADATA_COMPACT: 1/true force on, 0/false force off, unset → None."""
+    raw = (os.environ.get("DHARA_METADATA_COMPACT") or "").strip().lower()
+    if not raw:
+        return None
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def is_small_self_hosted_model(model: Optional[str]) -> bool:
+    mid = (model or DEFAULT_SELF_HOSTED_MODEL or "").strip().lower()
+    if not mid:
+        return True
+    if mid == DEFAULT_SELF_HOSTED_MODEL.lower():
+        # Default desktop model is the 1B-class gemma.
+        if any(m in mid for m in (":1b", "1b")):
+            return True
+    return any(marker in mid for marker in _SMALL_MODEL_MARKERS)
+
+
+def use_compact_metadata_prompt(
+    *,
+    self_hosted: bool,
+    model: Optional[str] = None,
+) -> bool:
+    override = metadata_compact_override()
+    if override is not None:
+        return override
+    if not self_hosted:
+        return False
+    return is_small_self_hosted_model(model)
+
+
+_DEFAULT_COMPACT_MAX_TOKENS = 400
+_MIN_COMPACT_MAX_TOKENS = 300
+
+
+def compact_metadata_max_tokens() -> int:
+    """DHARA_METADATA_COMPACT_MAX_TOKENS — default 400 for prose-only compact fills.
+
+    Clamped to 300..4000. Raise only when Stage 4 logs show frequent truncation.
+    """
+    raw = (os.environ.get("DHARA_METADATA_COMPACT_MAX_TOKENS") or "").strip()
+    if not raw:
+        return _DEFAULT_COMPACT_MAX_TOKENS
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_COMPACT_MAX_TOKENS
+    return max(_MIN_COMPACT_MAX_TOKENS, min(value, 4000))
+
+
+def generate_metadata_with_llm(
+    excel_facts: Dict[str, Any],
+    *,
+    kyds: Dict[str, Any],
+    complete_fn: Callable[..., str],
+    compact: bool = False,
+    deadline_monotonic: Optional[float] = None,
+) -> str:
+    """
+    Populate catalogue metadata fields using Excel/table facts and KYDS.
+
+    `complete_fn(prompt, max_tokens, **kwargs)` performs the LLM call — pass
+    ``TableExtractor(...)._complete``. When ``compact`` is True, send a shrunk
+    prose-only payload with no response_format (avoids Ollama JSON grammar tax).
+    """
+    if compact:
+        kyds_llm = prepare_kyds_for_compact_llm(kyds)
+        facts = shrink_facts_for_compact_llm(excel_facts)
+        data_blob = json.dumps(
+            {"excel_facts": facts, "dataset_context": kyds_llm},
+            default=str,
+        )
+        # Data first, instructions last (better for tiny models).
+        # No response_format: gemma3:1b is much faster without constrained JSON.
+        prompt = f"{data_blob}\n\n{COMPACT_INSTRUCTIONS}"
+        return complete_fn(
+            prompt,
+            compact_metadata_max_tokens(),
+            temperature=0.1,
+            deadline_monotonic=deadline_monotonic,
+        )
 
     kyds_llm = prepare_kyds_for_llm(kyds)
     user_content = {"excel_facts": excel_facts, "dataset_context": kyds_llm}
+    prompt = f"{_FULL_SYSTEM_PROMPT}\n\n{json.dumps(user_content, default=str)}"
+    return complete_fn(
+        prompt,
+        2500,
+        response_format=METADATA_RESPONSE_FORMAT,
+        temperature=None,
+        deadline_monotonic=deadline_monotonic,
+    )
 
-    prompt = f"{system_prompt}\n\n{json.dumps(user_content, default=str)}"
-    # Catalogue metadata can be verbose; under-tokenizing truncates JSON mid-string.
-    return complete_fn(prompt, 2500)
-
-METADATA_FIELDS = [
-    "title", "product", "category", "geography", "frequency", "time_period",
-    "data_source", "description", "last_updated", "future_release",
-    "key_statistics", "remarks",
-]
 
 def _extract_json_object(text: str) -> str:
     """Pull the first top-level `{...}` object out of an LLM reply."""
@@ -101,10 +249,10 @@ def _extract_json_object(text: str) -> str:
                 return text[start : i + 1]
     raise json.JSONDecodeError("Unbalanced JSON object", text, start)
 
+
 def _repair_json_text(text: str) -> str:
     """Best-effort cleanup for common LLM JSON mistakes."""
     cleaned = re.sub(r"```[a-zA-Z]*\n?", "", text or "").strip().rstrip("`").strip()
-    # Smart quotes → ASCII
     cleaned = (
         cleaned.replace("\u201c", '"')
         .replace("\u201d", '"')
@@ -115,9 +263,9 @@ def _repair_json_text(text: str) -> str:
         cleaned = _extract_json_object(cleaned)
     except json.JSONDecodeError:
         pass
-    # Trailing commas before } or ]
     cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
     return cleaned
+
 
 def parse_llm_metadata_output(llm_output: str) -> Dict[str, Any]:
     """
@@ -140,7 +288,6 @@ def parse_llm_metadata_output(llm_output: str) -> Dict[str, Any]:
             last_err = e
             continue
 
-    # Last resort: slice from first { to last } after repair.
     repaired = _repair_json_text(raw)
     start, end = repaired.find("{"), repaired.rfind("}")
     if start >= 0 and end > start:
@@ -154,8 +301,17 @@ def parse_llm_metadata_output(llm_output: str) -> Dict[str, Any]:
     detail = str(last_err) if last_err else "invalid JSON"
     raise ValueError(f"Could not parse metadata JSON from LLM ({detail})")
 
+
 __all__ = [
+    "COMPACT_INSTRUCTIONS",
+    "COMPACT_PROSE_FIELDS",
     "METADATA_FIELDS",
+    "METADATA_JSON_SCHEMA",
+    "METADATA_RESPONSE_FORMAT",
+    "compact_metadata_max_tokens",
     "generate_metadata_with_llm",
+    "is_small_self_hosted_model",
+    "metadata_compact_override",
     "parse_llm_metadata_output",
+    "use_compact_metadata_prompt",
 ]

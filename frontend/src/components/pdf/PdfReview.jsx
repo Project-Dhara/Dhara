@@ -11,25 +11,40 @@ import ErrorBanner from '../ui/ErrorBanner'
 import KydsSummaryCard from '../KydsSummaryCard'
 import PdfConsoleLayout from './PdfConsoleLayout'
 import ProcessingStepper from '../console/ProcessingStepper'
+import StageSubstepBreadcrumb from '../console/StageSubstepBreadcrumb'
+import { INVENTORY_CRUMBS } from '../console/ConsoleStages'
 import {
   PRIMARY_FILTERS,
   REASON_FILTER_IDS,
   REASON_LABELS,
   TABLE_EDIT_CHANNEL,
   closeEditorWindow,
-  collectReviewReasons,
   displayTitle,
   isAiClassified,
   matchesStatusFilter,
   matchesSourceTypeFilter,
   matchesTableSearch,
+  primaryReviewReason,
+  reviewFlagSummary,
   SOURCE_TYPE_FILTERS,
+  scrollElementIntoViewBelowSticky,
   tableHasMissingTitle,
   tableHeaderKey,
   tableSourceSubtitle,
 } from '../../lib/pdfReviewHelpers'
-import { DeleteConfirmDialog, MergeConfirmDialog, ReviewBadge, ScrollToTopButton, TableExpandPanel } from './PdfReviewAtoms'
+import {
+  ContinueAfterSelectionDialog,
+  DeleteConfirmDialog,
+  KeepSelectedConfirmDialog,
+  MergeConfirmDialog,
+  ReviewBadge,
+  ScrollToTopButton,
+  TableExpandPanel,
+} from './PdfReviewAtoms'
 import { TableDetail, TableTitleDisplay } from './TableDetail'
+import FilesReturnChoiceDialog from '../console/FilesReturnChoiceDialog'
+import { beginAppendFilesMode, goToConsoleFiles } from '../../lib/consoleSession'
+import { namesFromReviewTables } from '../../lib/existingDatasetNames'
 
 export function PdfTableEditorPage({ jobId, tableId }) {
   const [table, setTable] = useState(null)
@@ -113,13 +128,18 @@ export default function PdfReview({ jobId, filename, onDone }) {
   const [tableSearch, setTableSearch] = useState('')
   const [tablePage, setTablePage] = useState(0)
   const [selectedIds, setSelectedIds] = useState(() => new Set())
-  // null | 'delete' | 'download' | 'merge' — same checkbox UI, different confirm action
+  // null | 'keep' | 'delete' | 'download' | 'merge' — same checkbox UI, different confirm action
   const [selectMode, setSelectMode] = useState(null)
   const [pendingDeleteIds, setPendingDeleteIds] = useState(null)
   const [pendingMergeIds, setPendingMergeIds] = useState(null)
+  const [pendingKeepIds, setPendingKeepIds] = useState(null)
   const [deleting, setDeleting] = useState(false)
   const [merging, setMerging] = useState(false)
   const [continuing, setContinuing] = useState(false)
+  // Soft pipeline selection: tables stay visible; only these IDs continue.
+  // null = no filter (every table proceeds, previous behaviour).
+  const [pipelineSelectedIds, setPipelineSelectedIds] = useState(null)
+  const [continueWarnOpen, setContinueWarnOpen] = useState(false)
   // AI search over the existing list — null match set means regular text search.
   const [aiSearching, setAiSearching] = useState(false)
   const [aiMatchIds, setAiMatchIds] = useState(null)
@@ -129,8 +149,72 @@ export default function PdfReview({ jobId, filename, onDone }) {
   const [continuePhase, setContinuePhase] = useState('persist')
   const [downloadingZip, setDownloadingZip] = useState(false)
   const [downloadingId, setDownloadingId] = useState(null)
+  const [filesReturnOpen, setFilesReturnOpen] = useState(false)
   const rootRef = useRef(null)
+  const stickyFiltersRef = useRef(null)
+  const tableCardRefs = useRef(new Map())
   const router = useRouter()
+
+  const requestLeaveToFiles = () => setFilesReturnOpen(true)
+  const confirmStartOverFiles = () => {
+    setFilesReturnOpen(false)
+    onDone?.()
+  }
+  const confirmAddMoreFiles = () => {
+    setFilesReturnOpen(false)
+    beginAppendFilesMode(router, {
+      jobId,
+      existingFilenames: namesFromReviewTables(tables, filename),
+      returnPath: `/console/review?jobId=${encodeURIComponent(jobId)}`,
+    })
+  }
+  const handleStageGoToStep = (targetStep) => {
+    if (targetStep === 1) {
+      requestLeaveToFiles()
+      return
+    }
+    if (!jobId) return
+    if (targetStep === 2) {
+      router.push(`/console/review?jobId=${encodeURIComponent(jobId)}`)
+      return
+    }
+    if (targetStep >= 3) {
+      // Nothing to group when extraction produced zero tables.
+      if (Array.isArray(tables) && tables.length === 0) {
+        setError('No tables were extracted — upload another file or try again.')
+        return
+      }
+      const params = new URLSearchParams({ jobId })
+      if (targetStep > 3) params.set('step', String(targetStep))
+      router.push(`/console/grouping?${params.toString()}`)
+    }
+  }
+
+  // When a table card expands, bring it into view under the sticky filters so
+  // the opened preview is not stuck below the fold.
+  useEffect(() => {
+    if (!expanded) return undefined
+    const card = tableCardRefs.current.get(expanded)
+    if (!card) return undefined
+    let cancelled = false
+    let innerRaf = 0
+    const run = () => {
+      if (cancelled) return
+      scrollElementIntoViewBelowSticky(card, stickyFiltersRef.current)
+    }
+    // Wait for the accordion to mount / start opening before measuring.
+    const outerRaf = window.requestAnimationFrame(() => {
+      innerRaf = window.requestAnimationFrame(run)
+    })
+    // Nudge again after the expand animation so tall previews stay in view.
+    const t = window.setTimeout(run, 280)
+    return () => {
+      cancelled = true
+      window.cancelAnimationFrame(outerRaf)
+      window.cancelAnimationFrame(innerRaf)
+      window.clearTimeout(t)
+    }
+  }, [expanded])
 
   const triggerBlobDownload = async (url, fallbackName, init = {}) => {
     const res = await fetch(url, withAuthHeaders(init))
@@ -140,8 +224,19 @@ export default function PdfReview({ jobId, filename, onDone }) {
     }
     const blob = await res.blob()
     const cd = res.headers.get('Content-Disposition') || ''
-    const match = /filename="?([^";]+)"?/i.exec(cd)
-    const name = match?.[1] || fallbackName
+    const star = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(cd)
+    let name = fallbackName
+    if (star?.[1]) {
+      try {
+        name = decodeURIComponent(star[1].trim())
+      } catch {
+        name = fallbackName
+      }
+    } else {
+      const match = /filename\s*=\s*"([^"]+)"/i.exec(cd)
+        || /filename\s*=\s*([^;]+)/i.exec(cd)
+      if (match?.[1]) name = match[1].trim().replace(/^["']|["']$/g, '')
+    }
     const objectUrl = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = objectUrl
@@ -194,7 +289,25 @@ export default function PdfReview({ jobId, filename, onDone }) {
     }
   }
 
+  const requestContinueToGrouping = () => {
+    if (continuing) return
+    if (!tables?.length) {
+      setError('No tables were extracted — upload another file or try again.')
+      return
+    }
+    if (pipelineSelectedIds?.size) {
+      setContinueWarnOpen(true)
+      return
+    }
+    void continueToGrouping()
+  }
+
   const continueToGrouping = async () => {
+    setContinueWarnOpen(false)
+    if (!tables?.length) {
+      setError('No tables were extracted — upload another file or try again.')
+      return
+    }
     setContinuing(true)
     setContinuePhase('persist')
     setError('')
@@ -207,14 +320,26 @@ export default function PdfReview({ jobId, filename, onDone }) {
       } catch {
         /* best-effort */
       }
+      const approvedIds = pipelineSelectedIds?.size ? [...pipelineSelectedIds] : null
+      const tablesForContinue = approvedIds
+        ? (tables || []).filter((t) => approvedIds.includes(t.table_id))
+        : (tables || [])
+      if (!tablesForContinue.length) {
+        clearTimeout(phaseTimer)
+        setError('No tables were extracted — upload another file or try again.')
+        setContinuing(false)
+        setContinuePhase('persist')
+        return
+      }
       const res = await fetch(
         `/api/pdf/jobs/${jobId}/persist-approved`,
         withLlmKeyHeaders(withAuthHeaders({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           // Preview state is source of truth for titles / reviews at Continue.
+          // approved_table_ids (when set) limits which tables enter grouping.
           body: JSON.stringify({
-            tables: (tables || []).map((t) => ({
+            tables: tablesForContinue.map((t) => ({
               table_id: t.table_id,
               title: t.title ?? null,
               rows: t.rows,
@@ -224,6 +349,7 @@ export default function PdfReview({ jobId, filename, onDone }) {
               human_review_reason: t.human_review_reason,
               semantic_status: t.semantic_status,
             })),
+            ...(approvedIds ? { approved_table_ids: approvedIds } : {}),
           }),
         })),
       )
@@ -233,7 +359,7 @@ export default function PdfReview({ jobId, filename, onDone }) {
       }
       clearTimeout(phaseTimer)
       setContinuePhase('group')
-      router.push(`/console/grouping/${jobId}`)
+      router.push(`/console/grouping?jobId=${encodeURIComponent(jobId)}`)
     } catch (e) {
       clearTimeout(phaseTimer)
       setError(e.message || 'Could not continue to grouping')
@@ -244,27 +370,85 @@ export default function PdfReview({ jobId, filename, onDone }) {
 
   useEffect(() => {
     let cancelled = false
-    fetch(`/api/pdf/jobs/${jobId}/result`, withAuthHeaders())
-      .then(async (res) => {
-        if (!res.ok) {
-          let detail = ''
-          try {
-            const body = await res.json()
-            detail = body?.detail || ''
-          } catch { /* ignore */ }
-          if (res.status === 404) {
-            throw new Error(detail || 'This extraction job is no longer available (server restarted). Please upload the PDF again.')
-          }
-          if (res.status === 409) {
-            throw new Error(detail || 'Extraction is still running — wait for it to finish, then refresh.')
-          }
-          throw new Error(detail || 'Could not load results')
-        }
+    let waitTimer = null
+
+    const applyTables = (data) => {
+      if (cancelled || !data) return
+      setTables(Array.isArray(data?.tables) ? data.tables : [])
+      setError('')
+    }
+
+    const loadResult = async () => {
+      const res = await fetch(`/api/pdf/jobs/${jobId}/result`, withAuthHeaders())
+      if (res.ok) {
         return res.json()
+      }
+      let detail = ''
+      try {
+        const body = await res.json()
+        detail = body?.detail || ''
+      } catch { /* ignore */ }
+      if (res.status === 404) {
+        throw new Error(detail || 'This extraction job is no longer available (server restarted). Please upload the PDF again.')
+      }
+      if (res.status === 409) {
+        // Append / batch still running — wait for job done then retry.
+        const err = new Error(detail || 'Extraction is still running')
+        err.code = 409
+        throw err
+      }
+      throw new Error(detail || 'Could not load results')
+    }
+
+    const waitUntilDoneThenLoad = async () => {
+      const maxAttempts = 90
+      for (let i = 0; i < maxAttempts; i += 1) {
+        if (cancelled) return
+        const st = await fetch(`/api/pdf/jobs/${jobId}`, withAuthHeaders())
+        if (!st.ok) throw new Error('Lost track of this processing job')
+        const job = await st.json()
+        const status = String(job?.status || '')
+        if (status === 'done' || status === 'completed_with_errors') {
+          const files = Array.isArray(job?.batch_files) ? job.batch_files : []
+          const pending = files.some((f) => {
+            const s = String(f?.status || '').toLowerCase()
+            return s === 'queued' || s === 'running'
+          })
+          if (!pending) {
+            const data = await loadResult()
+            applyTables(data)
+            return
+          }
+        }
+        if (status === 'cancelled') {
+          throw new Error('This job was cancelled')
+        }
+        if (status === 'error' || status === 'failed') {
+          throw new Error(String(job?.message || job?.error || 'Processing failed'))
+        }
+        await new Promise((resolve) => {
+          waitTimer = setTimeout(resolve, 2000)
+        })
+      }
+      throw new Error('Extraction is still running — wait for it to finish, then refresh.')
+    }
+
+    loadResult()
+      .then(applyTables)
+      .catch((e) => {
+        if (cancelled) return
+        if (e?.code === 409) {
+          waitUntilDoneThenLoad().catch((err) => {
+            if (!cancelled) setError(err.message || 'Could not load results')
+          })
+          return
+        }
+        setError(e.message)
       })
-      .then((data) => { if (!cancelled) setTables(data.tables) })
-      .catch((e) => { if (!cancelled) setError(e.message) })
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+      if (waitTimer) clearTimeout(waitTimer)
+    }
   }, [jobId])
 
   // Sync when the full-page editor tab saves (BroadcastChannel + storage fallback).
@@ -293,19 +477,27 @@ export default function PdfReview({ jobId, filename, onDone }) {
         /* ignore */
       }
     }
-    const onFocus = () => {
-      // Re-fetch so this tab stays fresh if BroadcastChannel was blocked.
+    const refetchResult = () => {
+      // Re-fetch so this tab stays fresh after append / BroadcastChannel blocked.
       fetch(`/api/pdf/jobs/${jobId}/result`, withAuthHeaders())
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => { if (data?.tables) setTables(data.tables) })
         .catch(() => {})
     }
+    const onFocus = () => { refetchResult() }
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        refetchResult()
+      }
+    }
     window.addEventListener('storage', onStorage)
     window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisibility)
     return () => {
       bc?.close()
       window.removeEventListener('storage', onStorage)
       window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [jobId])
 
@@ -328,43 +520,57 @@ export default function PdfReview({ jobId, filename, onDone }) {
     setReviewedIds((prev) => new Set(prev).add(tableId))
   }
 
+  const removeTablesByIds = async (ids) => {
+    if (!ids?.length) return
+    const res = await fetch(`/api/pdf/jobs/${jobId}/tables/delete`, withAuthHeaders({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ table_ids: ids }),
+    }))
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}))
+      throw new Error(body.detail || 'Could not remove tables')
+    }
+    const idSet = new Set(ids)
+    setTables((prev) => prev.filter((t) => !idSet.has(t.table_id)))
+    setReviewedIds((prev) => {
+      const next = new Set(prev)
+      ids.forEach((id) => next.delete(id))
+      return next
+    })
+    setPipelineSelectedIds((prev) => {
+      if (!prev?.size) return prev
+      const next = new Set([...prev].filter((id) => !idSet.has(id)))
+      return next.size ? next : null
+    })
+    setAiMatchIds((prev) => (prev ? prev.filter((id) => !idSet.has(id)) : prev))
+    if (expanded && idSet.has(expanded)) setExpanded(null)
+    setSelectedIds(new Set())
+    setSelectMode(null)
+  }
+
   const confirmDelete = async () => {
     if (!pendingDeleteIds?.length) return
     setDeleting(true)
     const ids = [...pendingDeleteIds]
     try {
-      const res = await fetch(`/api/pdf/jobs/${jobId}/tables/delete`, withAuthHeaders({
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ table_ids: ids }),
-      }))
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}))
-        throw new Error(body.detail || 'Could not delete tables')
-      }
-      const idSet = new Set(ids)
-      setTables((prev) => prev.filter((t) => !idSet.has(t.table_id)))
-      setSelectedIds((prev) => {
-        const next = new Set(prev)
-        ids.forEach((id) => next.delete(id))
-        return next
-      })
-      setReviewedIds((prev) => {
-        const next = new Set(prev)
-        ids.forEach((id) => next.delete(id))
-        return next
-      })
-      setAiMatchIds((prev) => (prev ? prev.filter((id) => !idSet.has(id)) : prev))
-      if (expanded && idSet.has(expanded)) setExpanded(null)
+      await removeTablesByIds(ids)
       setPendingDeleteIds(null)
-      setSelectedIds(new Set())
-      setSelectMode(null)
     } catch (e) {
       setError(e.message || 'Could not delete tables')
       setPendingDeleteIds(null)
     } finally {
       setDeleting(false)
     }
+  }
+
+  const confirmKeepSelected = () => {
+    if (!pendingKeepIds?.length) return
+    setPipelineSelectedIds(new Set(pendingKeepIds))
+    setPendingKeepIds(null)
+    setSelectedIds(new Set())
+    setSelectMode(null)
+    setTablePage(0)
   }
 
   const clearAiSearch = ({ keepSelectMode = false } = {}) => {
@@ -483,30 +689,54 @@ export default function PdfReview({ jobId, filename, onDone }) {
 
   const enterSelectMode = (mode) => {
     setSelectMode(mode)
-    setSelectedIds(new Set())
+    // Re-open Select with the current pipeline picks pre-checked so the
+    // steward can add more without starting from scratch.
+    setSelectedIds(
+      mode === 'keep' && pipelineSelectedIds?.size
+        ? new Set(pipelineSelectedIds)
+        : new Set(),
+    )
     setExpanded(null)
     setTablePage(0)
   }
 
+  // Grouping stays locked until there is at least one table to continue with.
+  const reviewMaxStepReached = Array.isArray(tables) && tables.length > 0 ? 3 : 2
+
   if (error && !tables) {
     return (
-      <PdfConsoleLayout jobId={jobId} step={2} maxStepReached={3}>
+      <PdfConsoleLayout jobId={jobId} step={2} maxStepReached={reviewMaxStepReached} onGoToStep={handleStageGoToStep}>
+        <FilesReturnChoiceDialog
+          open={filesReturnOpen}
+          onCancel={() => setFilesReturnOpen(false)}
+          onAddMore={confirmAddMoreFiles}
+          onStartOver={confirmStartOverFiles}
+        />
         <div className="flex flex-col gap-[18px]">
           <div className="flex flex-col">
             <button
               type="button"
               className="mb-3.5 inline-flex items-center gap-1.5 self-start text-[15px] font-semibold text-teal hover:text-teal-dark"
-              onClick={onDone}
+              onClick={requestLeaveToFiles}
             >
               <ArrowLeft className="h-4 w-4" strokeWidth={2} aria-hidden />
               Upload another PDF
             </button>
-            <div className="font-display text-[26px] font-medium leading-tight text-ink">Review Extracted Tables</div>
+            <StageSubstepBreadcrumb
+              crumbs={INVENTORY_CRUMBS}
+              activeId="preview"
+              onNavigate={(next) => {
+                if (next === 'files') requestLeaveToFiles()
+              }}
+              isReachable={() => true}
+              ariaLabel="Dataset inventory"
+              size="page"
+            />
             <div className="mt-1 text-[15px] text-ink-soft">Couldn’t load this extraction job.</div>
           </div>
           <div className="flex flex-col gap-3 rounded-xl border border-line bg-white p-5 shadow-sm sm:p-6">
             <ErrorBanner>{error}</ErrorBanner>
-            <Button variant="primary" className="self-start" onClick={onDone}>Upload PDF again</Button>
+            <Button variant="primary" className="self-start" onClick={requestLeaveToFiles}>Upload PDF again</Button>
           </div>
         </div>
       </PdfConsoleLayout>
@@ -514,10 +744,25 @@ export default function PdfReview({ jobId, filename, onDone }) {
   }
   if (!tables) {
     return (
-      <PdfConsoleLayout jobId={jobId} step={2} maxStepReached={3}>
+      <PdfConsoleLayout jobId={jobId} step={2} maxStepReached={reviewMaxStepReached} onGoToStep={handleStageGoToStep}>
+        <FilesReturnChoiceDialog
+          open={filesReturnOpen}
+          onCancel={() => setFilesReturnOpen(false)}
+          onAddMore={confirmAddMoreFiles}
+          onStartOver={confirmStartOverFiles}
+        />
         <div className="flex flex-col gap-[18px]">
           <div className="flex flex-col">
-            <div className="font-display text-[26px] font-medium leading-tight text-ink">Review Extracted Tables</div>
+            <StageSubstepBreadcrumb
+              crumbs={INVENTORY_CRUMBS}
+              activeId="preview"
+              onNavigate={(next) => {
+                if (next === 'files') requestLeaveToFiles()
+              }}
+              isReachable={() => true}
+              ariaLabel="Dataset inventory"
+              size="page"
+            />
             <div className="mt-1 text-[15px] text-ink-soft">Loading results…</div>
           </div>
           <div className="rounded-xl border border-line bg-white p-5 py-10 text-center text-ink-soft shadow-sm sm:p-6">
@@ -541,11 +786,11 @@ export default function PdfReview({ jobId, filename, onDone }) {
         key: 'group',
         label: 'Grouping similar tables',
         status: persistDone ? 'active' : 'pending',
-        message: persistDone ? 'Building embeddings and proposing groups…' : undefined,
+        message: persistDone ? 'Grouping tables by title…' : undefined,
       },
     ]
     return (
-      <PdfConsoleLayout jobId={jobId} step={2} maxStepReached={3}>
+      <PdfConsoleLayout jobId={jobId} step={2} maxStepReached={reviewMaxStepReached}>
         <div className="mx-auto flex max-w-xl flex-col gap-8 py-8">
           <div>
             <div className="font-display text-xl font-medium text-ink">{filename || 'Preparing grouping'}</div>
@@ -554,6 +799,62 @@ export default function PdfReview({ jobId, filename, onDone }) {
             </div>
           </div>
           <ProcessingStepper steps={continueSteps} />
+        </div>
+      </PdfConsoleLayout>
+    )
+  }
+
+  // Zero tables: stop on Preview with a clear message — never offer Continue / Grouping.
+  if (tables.length === 0) {
+    return (
+      <PdfConsoleLayout jobId={jobId} step={2} maxStepReached={2} onGoToStep={handleStageGoToStep}>
+        <FilesReturnChoiceDialog
+          open={filesReturnOpen}
+          onCancel={() => setFilesReturnOpen(false)}
+          onAddMore={confirmAddMoreFiles}
+          onStartOver={confirmStartOverFiles}
+        />
+        <div className="flex flex-col gap-[18px]">
+          <div className="flex flex-col">
+            <button
+              type="button"
+              className="mb-3.5 inline-flex items-center gap-1.5 self-start text-[15px] font-semibold text-teal hover:text-teal-dark"
+              onClick={requestLeaveToFiles}
+            >
+              <ArrowLeft className="h-4 w-4" strokeWidth={2} aria-hidden />
+              Upload another file
+            </button>
+            <StageSubstepBreadcrumb
+              crumbs={INVENTORY_CRUMBS}
+              activeId="preview"
+              onNavigate={(next) => {
+                if (next === 'files') requestLeaveToFiles()
+              }}
+              isReachable={() => true}
+              ariaLabel="Dataset inventory"
+              size="page"
+            />
+            <div className="mt-1.5 text-[13px] font-medium text-ink">
+              {filename || 'Uploaded file'}
+            </div>
+          </div>
+          <div className="flex flex-col gap-4 rounded-xl border border-line bg-white p-5 shadow-sm sm:p-6">
+            <div className="font-display text-xl font-medium text-ink">No tables found</div>
+            <ErrorBanner>
+              No tables were extracted — upload another file or try again
+            </ErrorBanner>
+            <p className="m-0 text-[14px] leading-relaxed text-ink-soft">
+              This upload finished without any usable tables, so grouping cannot continue.
+            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              <Button variant="primary" onClick={() => goToConsoleFiles(router)}>
+                Upload another file
+              </Button>
+              <Button variant="secondary" onClick={() => goToConsoleFiles(router)}>
+                Try again
+              </Button>
+            </div>
+          </div>
         </div>
       </PdfConsoleLayout>
     )
@@ -571,9 +872,8 @@ export default function PdfReview({ jobId, filename, onDone }) {
     if (matchesStatusFilter(t, 'no_review', reviewed)) filterCounts.no_review += 1
     if (isAiClassified(t)) filterCounts.dev_ai_classified += 1
     else filterCounts.dev_auto_extracted += 1
-    for (const reason of collectReviewReasons(t)) {
-      if (filterCounts[reason] !== undefined) filterCounts[reason] += 1
-    }
+    const primary = primaryReviewReason(t)
+    if (primary && filterCounts[primary] !== undefined) filterCounts[primary] += 1
   }
 
   const primaryFilterOptions = [
@@ -640,6 +940,14 @@ export default function PdfReview({ jobId, filename, onDone }) {
     if (key) {
       filteredTables = filteredTables.filter((t) => tableHeaderKey(t) === key)
     }
+  }
+  // Pipeline selection: keep every table visible, but float selected ones to the top.
+  if (pipelineSelectedIds?.size) {
+    filteredTables = [...filteredTables].sort((a, b) => {
+      const aSel = pipelineSelectedIds.has(a.table_id) ? 0 : 1
+      const bSel = pipelineSelectedIds.has(b.table_id) ? 0 : 1
+      return aSel - bSel
+    })
   }
   const TABLES_PER_PAGE = 25
   const filteredCount = filteredTables.length
@@ -714,17 +1022,27 @@ export default function PdfReview({ jobId, filename, onDone }) {
     </div>
   ) : null
 
-  const chipClass = (active) =>
+  const chipClass = (active, { review = false } = {}) =>
     `dhara-tab flex h-8 flex-none items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-semibold ${
-      active
-        ? 'border-teal-deep bg-teal-deep text-cream'
-        : 'border-line bg-white text-ink-soft hover:border-teal/35 hover:bg-sage hover:text-teal-deep'
+      review
+        ? (active
+          ? 'border-[#E8A05A] bg-[#F5C48A] text-[#8A4A12]'
+          : 'border-[#F0B27A]/55 bg-[#FFF6EE] text-[#D4782E] hover:border-[#E8A05A] hover:bg-[#FFECD8]')
+        : (active
+          ? 'border-teal-deep bg-teal-deep text-cream'
+          : 'border-line bg-white text-ink-soft hover:border-teal/35 hover:bg-sage hover:text-teal-deep')
     }`
 
   return (
-    <PdfConsoleLayout jobId={jobId} step={2} maxStepReached={3}>
+    <PdfConsoleLayout jobId={jobId} step={2} maxStepReached={reviewMaxStepReached} onGoToStep={handleStageGoToStep}>
     <div ref={rootRef} className="flex flex-col gap-[18px]">
       <ScrollToTopButton scrollRootRef={rootRef} />
+      <FilesReturnChoiceDialog
+        open={filesReturnOpen}
+        onCancel={() => setFilesReturnOpen(false)}
+        onAddMore={confirmAddMoreFiles}
+        onStartOver={confirmStartOverFiles}
+      />
       {pendingDeleteIds && (
         <DeleteConfirmDialog
           count={pendingDeleteIds.length}
@@ -741,6 +1059,23 @@ export default function PdfReview({ jobId, filename, onDone }) {
           merging={merging}
         />
       )}
+      {pendingKeepIds && (
+        <KeepSelectedConfirmDialog
+          keepCount={pendingKeepIds.length}
+          dropCount={Math.max(0, (tables?.length || 0) - pendingKeepIds.length)}
+          onCancel={() => setPendingKeepIds(null)}
+          onConfirm={confirmKeepSelected}
+          keeping={false}
+        />
+      )}
+      {continueWarnOpen && (
+        <ContinueAfterSelectionDialog
+          count={pipelineSelectedIds?.size || 0}
+          onCancel={() => !continuing && setContinueWarnOpen(false)}
+          onConfirm={() => { void continueToGrouping() }}
+          continuing={continuing}
+        />
+      )}
 
       {/* Page header — title / purpose stay above the content panel */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -748,12 +1083,21 @@ export default function PdfReview({ jobId, filename, onDone }) {
           <button
             type="button"
             className="mb-3.5 inline-flex items-center gap-1.5 text-[15px] font-semibold text-teal hover:text-teal-dark"
-            onClick={onDone}
+            onClick={requestLeaveToFiles}
           >
             <ArrowLeft className="h-4 w-4" strokeWidth={2} aria-hidden />
             Upload another file
           </button>
-          <div className="font-display text-[26px] font-medium leading-tight text-ink">Review Extracted Tables</div>
+          <StageSubstepBreadcrumb
+            crumbs={INVENTORY_CRUMBS}
+            activeId="preview"
+            onNavigate={(next) => {
+              if (next === 'files') requestLeaveToFiles()
+            }}
+            isReachable={() => true}
+            ariaLabel="Dataset inventory"
+            size="page"
+          />
           <div className="mt-1.5 text-[13px] font-medium text-ink">
             {filename || 'PDF report'}
             {filteredCount > 0 ? (
@@ -772,7 +1116,7 @@ export default function PdfReview({ jobId, filename, onDone }) {
 
       {/* Content box: filters stick at the top of the scrollport while tables scroll underneath. */}
       <div className="rounded-xl border border-line bg-white shadow-sm">
-        <div className="sticky top-0 z-20 space-y-2 rounded-t-xl border-b border-line bg-white px-5 py-3 sm:px-6">
+        <div ref={stickyFiltersRef} className="sticky top-0 z-20 space-y-2 rounded-t-xl border-b border-line bg-white px-5 py-3 sm:px-6">
           <div className="space-y-1">
             <div className="flex flex-col gap-2 sm:flex-row sm:items-stretch">
               <label
@@ -875,13 +1219,17 @@ export default function PdfReview({ jobId, filename, onDone }) {
               Filter by:
             </span>
             <div className="flex min-w-0 flex-1 flex-wrap gap-2" role="tablist" aria-label="Filter tables by review status">
-              {primaryFilterOptions.map(({ id, label }) => (
+              {primaryFilterOptions.map(({ id, label }) => {
+                const isReviewChip = id === 'needs_review'
+                const active = activeFilter === id
+                  || (id === 'needs_review' && REASON_FILTER_IDS.includes(activeFilter))
+                return (
                 <button
                   key={id}
                   type="button"
                   role="tab"
-                  aria-selected={activeFilter === id || (id === 'needs_review' && REASON_FILTER_IDS.includes(activeFilter))}
-                  className={chipClass(activeFilter === id || (id === 'needs_review' && REASON_FILTER_IDS.includes(activeFilter)))}
+                  aria-selected={active}
+                  className={chipClass(active, { review: isReviewChip })}
                   onClick={() => {
                     setStatusFilter(id)
                     setExpanded(null)
@@ -890,34 +1238,35 @@ export default function PdfReview({ jobId, filename, onDone }) {
                 >
                   {label}
                   <span className={`rounded-full px-1.5 py-px text-[11px] font-bold transition-colors duration-[420ms] ${
-                    activeFilter === id || (id === 'needs_review' && REASON_FILTER_IDS.includes(activeFilter))
-                      ? 'bg-cream/20 text-cream'
-                      : 'bg-cream text-ink-soft'
+                    active
+                      ? (isReviewChip ? 'bg-white/30 text-[#8A4A12]' : 'bg-cream/20 text-cream')
+                      : (isReviewChip ? 'bg-white/80 text-[#D4782E]' : 'bg-cream text-ink-soft')
                   }`}>
                     {filterCounts[id] ?? 0}
                   </span>
                 </button>
-              ))}
+                )
+              })}
             </div>
             {!selectMode ? (
               <div className="ml-auto flex flex-none items-center gap-2">
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={tables.length < 2}
-                  onClick={() => enterSelectMode('merge')}
-                  title="Merge tables that share the same column headers"
+                  disabled={tables.length === 0}
+                  onClick={() => enterSelectMode('keep')}
+                  title="Choose which tables continue to grouping and later steps"
                 >
-                  Merge
+                  {pipelineSelectedIds?.size ? `Select (${pipelineSelectedIds.size})` : 'Select'}
                 </Button>
                 <Button
                   variant="secondary"
                   size="sm"
-                  className="!border-[#c45c4a] !text-[#c45c4a] hover:!bg-[#fff1ee]"
-                  disabled={tables.length === 0}
-                  onClick={() => enterSelectMode('delete')}
+                  disabled={tables.length < 2}
+                  onClick={() => enterSelectMode('merge')}
+                  title="Merge tables that flow into multiple pages"
                 >
-                  Delete
+                  Merge
                 </Button>
                 <Button
                   variant="secondary"
@@ -927,6 +1276,15 @@ export default function PdfReview({ jobId, filename, onDone }) {
                   title="Select tables to download as a ZIP"
                 >
                   Download
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="!border-[#c45c4a] !text-[#c45c4a] hover:!bg-[#fff1ee]"
+                  disabled={tables.length === 0}
+                  onClick={() => enterSelectMode('delete')}
+                >
+                  Delete
                 </Button>
               </div>
             ) : null}
@@ -966,13 +1324,15 @@ export default function PdfReview({ jobId, filename, onDone }) {
               <span className="flex-none text-[12px] font-semibold tracking-wide text-ink-soft">
                 Reason:
               </span>
-              {reasonFilterOptions.map(({ id, label }) => (
+              {reasonFilterOptions.map(({ id, label }) => {
+                const active = activeFilter === id
+                return (
                 <button
                   key={id}
                   type="button"
                   role="tab"
-                  aria-selected={activeFilter === id}
-                  className={chipClass(activeFilter === id)}
+                  aria-selected={active}
+                  className={chipClass(active, { review: true })}
                   onClick={() => {
                     setStatusFilter(id)
                     setExpanded(null)
@@ -981,12 +1341,13 @@ export default function PdfReview({ jobId, filename, onDone }) {
                 >
                   {label}
                   <span className={`rounded-full px-1.5 py-px text-[11px] font-bold transition-colors duration-[420ms] ${
-                    activeFilter === id ? 'bg-cream/20 text-cream' : 'bg-cream text-ink-soft'
+                    active ? 'bg-white/30 text-[#8A4A12]' : 'bg-white/80 text-[#D4782E]'
                   }`}>
                     {filterCounts[id] ?? 0}
                   </span>
                 </button>
-              ))}
+                )
+              })}
             </div>
           </TableExpandPanel>
 
@@ -995,7 +1356,7 @@ export default function PdfReview({ jobId, filename, onDone }) {
               <label className="flex cursor-pointer items-center gap-2 text-[13px] font-semibold text-ink">
                 <input
                   type="checkbox"
-                  className="h-3.5 w-3.5 accent-teal"
+                  className="h-4 w-4 rounded-md accent-teal"
                   checked={allFilteredSelected}
                   disabled={filteredIds.length === 0}
                   onChange={toggleSelectAllFiltered}
@@ -1004,13 +1365,19 @@ export default function PdfReview({ jobId, filename, onDone }) {
               </label>
               <span className="text-[12.5px] text-ink-soft">
                 {selectedCount === 0
-                  ? (selectMode === 'merge' ? 'Select a table — then only matching headers stay listed' : 'None selected')
+                  ? (selectMode === 'merge'
+                    ? 'Select a table — then only matching headers stay listed'
+                    : selectMode === 'keep'
+                      ? 'Select the tables that should continue in the pipeline'
+                      : 'None selected')
                   : `${selectedCount} selected`}
                 {selectMode === 'download'
                   ? ' · download as ZIP'
                   : selectMode === 'merge'
                     ? ' · merge same-header tables'
-                    : ' · delete'}
+                    : selectMode === 'keep'
+                      ? ' · for grouping (all tables stay listed)'
+                      : ' · delete'}
               </span>
               <div className="ml-auto flex flex-wrap items-center gap-2">
                 <Button variant="secondary" size="sm" onClick={exitSelectMode} disabled={downloadingZip || merging}>
@@ -1035,6 +1402,30 @@ export default function PdfReview({ jobId, filename, onDone }) {
                   >
                     Merge selected{selectedCount >= 2 ? ` (${selectedCount})` : ''}
                   </Button>
+                ) : selectMode === 'keep' ? (
+                  <>
+                    {pipelineSelectedIds?.size ? (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          setPipelineSelectedIds(null)
+                          setSelectedIds(new Set())
+                          setSelectMode(null)
+                        }}
+                      >
+                        Clear selection
+                      </Button>
+                    ) : null}
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={selectedCount === 0}
+                      onClick={() => setPendingKeepIds([...selectedIds])}
+                    >
+                      Use selected{selectedCount ? ` (${selectedCount})` : ''}
+                    </Button>
+                  </>
                 ) : (
                   <>
                     <Button
@@ -1073,19 +1464,42 @@ export default function PdfReview({ jobId, filename, onDone }) {
                 ? 'No other tables share these column headers.'
                 : searchQuery
                   ? `No tables match “${searchQuery}”.`
-                  : 'No tables match this filter.'}
+                  : tables.length === 0
+                    ? 'No tables were extracted from this file. Upload another file or try again.'
+                    : 'No tables match this filter.'}
             </div>
           ) : pageTables.map((t) => {
             const isOpen = expanded === t.table_id
             const reviewed = reviewedIds.has(t.table_id)
             const selected = selectedIds.has(t.table_id)
+            const inPipeline = Boolean(pipelineSelectedIds?.has(t.table_id))
+            const primaryReason = primaryReviewReason(t)
+            const flagSummary = reviewed ? '' : reviewFlagSummary(t)
+            const needsReviewBadge = Boolean(primaryReason)
+              || Boolean(t.human_review_needed)
+              || tableHasMissingTitle(t)
             return (
-              <div key={t.table_id} className={`overflow-hidden rounded-lg border bg-surface transition-[border-color] duration-300 ease-out ${isOpen ? 'border-teal' : selectMode && selected ? 'border-teal/50' : 'border-line'}`}>
-                <div className="flex items-start gap-2.5 px-3.5 py-2.5 hover:bg-cream">
+              <div
+                key={t.table_id}
+                ref={(node) => {
+                  if (node) tableCardRefs.current.set(t.table_id, node)
+                  else tableCardRefs.current.delete(t.table_id)
+                }}
+                className={`overflow-hidden rounded-2xl border transition-[border-color,background-color] duration-300 ease-out ${
+                  isOpen
+                    ? 'border-teal bg-surface'
+                    : inPipeline
+                      ? 'border-teal/55 bg-sage/50'
+                      : selectMode && selected
+                        ? 'border-teal/50 bg-surface'
+                        : 'border-line bg-surface'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 px-3.5 py-2.5 hover:bg-cream">
                   {selectMode && (
                     <input
                       type="checkbox"
-                      className="mt-1 h-3.5 w-3.5 flex-none accent-teal"
+                      className="h-4 w-4 flex-none rounded-md accent-teal"
                       checked={selected}
                       aria-label={`Select ${displayTitle(t) || `page ${t.page} table`}`}
                       onChange={() => toggleSelected(t.table_id)}
@@ -1093,18 +1507,34 @@ export default function PdfReview({ jobId, filename, onDone }) {
                     />
                   )}
                   <div
-                    className="flex min-w-0 flex-1 cursor-pointer items-start justify-between gap-3"
+                    className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-3"
                     onClick={() => setExpanded(isOpen ? null : t.table_id)}
                   >
                     <div className="min-w-0 flex-1">
-                      <TableTitleDisplay table={t} />
-                      <div className="mt-0.5 text-[11.5px] leading-snug text-ink-soft">
-                        {tableSourceSubtitle(t) || `Page ${t.page}`}
-                        {' · '}{t.semantic_status === 'classified' ? 'AI-classified' : 'Auto-accepted (no AI review)'}
+                      <div className="flex min-w-0 items-center gap-2">
+                        <div className="min-w-0 flex-1">
+                          <TableTitleDisplay table={t} />
+                        </div>
+                        {inPipeline ? (
+                          <span className="flex-none rounded-md border border-teal/35 bg-sage px-1.5 py-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-teal-deep">
+                            Selected
+                          </span>
+                        ) : null}
                       </div>
+                      {tableSourceSubtitle(t) ? (
+                        <div className="mt-0.5 text-[11.5px] leading-snug text-ink-soft">
+                          {tableSourceSubtitle(t)}
+                        </div>
+                      ) : null}
+                      {flagSummary ? (
+                        <div className="mt-1 text-[11.5px] leading-snug text-[#a65b1a]">
+                          {flagSummary}
+                        </div>
+                      ) : null}
                     </div>
-                    <div className="flex flex-none items-center gap-2">
-                      {!selectMode && (
+                    {/* Download in a fixed slot; status stays natural-width and right-aligned */}
+                    <div className="flex flex-none items-center gap-1.5">
+                      {!selectMode ? (
                         <button
                           type="button"
                           className="flex h-7 w-7 flex-none items-center justify-center rounded border border-line text-ink-soft hover:border-teal hover:text-teal disabled:opacity-50"
@@ -1122,27 +1552,24 @@ export default function PdfReview({ jobId, filename, onDone }) {
                             <Download className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden />
                           )}
                         </button>
-                      )}
-                      {reviewed ? (
-                        <Badge tone="ok">
-                          <span className="inline-flex items-center gap-1">
-                            <Check className="h-3 w-3" strokeWidth={2.5} aria-hidden />
-                            Reviewed
-                          </span>
-                        </Badge>
                       ) : (
-                        <ReviewBadge
-                          needed={
-                            Boolean(t.human_review_needed)
-                            || tableHasMissingTitle(t)
-                            || collectReviewReasons(t).size > 0
-                          }
-                          reason={
-                            t.human_review_reason
-                            || (tableHasMissingTitle(t) ? 'uncertain_title' : null)
-                          }
-                        />
+                        <span className="h-7 w-7 flex-none" aria-hidden />
                       )}
+                      <div className="flex h-7 w-[9.25rem] flex-none items-center justify-end">
+                        {reviewed ? (
+                          <Badge tone="ok">
+                            <span className="inline-flex items-center gap-1">
+                              <Check className="h-3 w-3" strokeWidth={2.5} aria-hidden />
+                              Reviewed
+                            </span>
+                          </Badge>
+                        ) : (
+                          <ReviewBadge
+                            needed={needsReviewBadge}
+                            reason={primaryReason}
+                          />
+                        )}
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -1174,14 +1601,25 @@ export default function PdfReview({ jobId, filename, onDone }) {
       </div>
 
       <div className="flex items-center justify-end gap-4">
-        <Button variant="primary" disabled={continuing} onClick={continueToGrouping} className="inline-flex items-center gap-1.5">
-          {continuing ? 'Saving…' : (
-            <>
-              Continue
-              <ArrowRight className="h-4 w-4" strokeWidth={2} aria-hidden />
-            </>
-          )}
-        </Button>
+        {tables.length === 0 ? (
+          <>
+            <Button variant="secondary" onClick={() => goToConsoleFiles(router)}>
+              Try again
+            </Button>
+            <Button variant="primary" onClick={() => goToConsoleFiles(router)}>
+              Upload another file
+            </Button>
+          </>
+        ) : (
+          <Button variant="primary" disabled={continuing} onClick={requestContinueToGrouping} className="inline-flex items-center gap-1.5">
+            {continuing ? 'Saving…' : (
+              <>
+                Continue
+                <ArrowRight className="h-4 w-4" strokeWidth={2} aria-hidden />
+              </>
+            )}
+          </Button>
+        )}
       </div>
     </div>
     </PdfConsoleLayout>

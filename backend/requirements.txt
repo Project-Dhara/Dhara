@@ -28,6 +28,7 @@ idna==3.19
 jiter==0.16.0
 openai==1.59.6
 openpyxl==3.1.5
+xlrd==2.0.2
 proto-plus==1.28.3
 protobuf==7.35.1
 psycopg2-binary==2.9.12
@@ -56,3 +57,11 @@ websockets==17.0.1
 pandas==2.2.3
 pymupdf==1.24.11
 mcp>=1.6.0,<2
+# Optional NCO local embeddings / cross-encoder (NCO_EMBEDDING_MODEL).
+# Desktop prepare-backend installs CPU torch from download.pytorch.org/whl/cpu
+# and omits accelerate unless required. Use -SkipEmbeddings to strip this stack.
+torch>=2.2,<3
+transformers>=4.50,<5
+sentence-transformers>=3.0,<6
+accelerate>=0.33,<2
+huggingface-hub>=0.24,<1

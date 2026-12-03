@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from sqlalchemy import delete, func, or_, select, text, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.db.models.pdf import (
     PdfJob,
@@ -41,12 +41,26 @@ def _class_value(field: Any) -> Optional[str]:
 
 
 def classification_dict(table: dict) -> dict:
+    from app.services.ingestion.review_tables import PROVENANCE_KEY, provenance_from_table
+
     out: dict[str, Any] = {}
     for key in CLASSIFICATION_FIELDS:
         if key in table:
             out[key] = table[key]
     if isinstance(table.get("classification"), dict):
-        out = {**table["classification"], **out}
+        prior = {
+            k: v
+            for k, v in table["classification"].items()
+            if k != PROVENANCE_KEY
+        }
+        out = {**prior, **out}
+    prov = provenance_from_table(table)
+    if prov:
+        out[PROVENANCE_KEY] = prov
+    elif isinstance(table.get("classification"), dict):
+        legacy = table["classification"].get(PROVENANCE_KEY)
+        if isinstance(legacy, dict) and legacy:
+            out[PROVENANCE_KEY] = legacy
     return out
 
 
@@ -113,11 +127,24 @@ def _row_to_working_job(job: PdfJob) -> dict:
 
 
 def _row_to_table(row: PdfTable) -> dict:
+    from app.services.ingestion.review_tables import (
+        PROVENANCE_KEY,
+        enrich_table_for_review,
+    )
+
     classification = row.classification or {}
     if isinstance(classification, str):
         classification = json.loads(classification)
+    if not isinstance(classification, dict):
+        classification = {}
+    else:
+        classification = dict(classification)
+    # Keep provenance for reopen, but do not expose it as a classification field.
+    prov = classification.pop(PROVENANCE_KEY, None)
+    if not isinstance(prov, dict):
+        prov = {}
     flat = flatten_classification_text(classification)
-    return {
+    base = {
         "id": str(row.id),
         "job_id": row.job_id,
         "table_id": row.table_id,
@@ -138,6 +165,18 @@ def _row_to_table(row: PdfTable) -> dict:
         "human_review_reason": row.human_review_reason,
         "semantic_status": row.semantic_status,
     }
+    for key, value in prov.items():
+        if value is not None and value != "":
+            base[key] = value
+    # Same read-time review refresh as job-result flatten (clears stale flags).
+    return enrich_table_for_review(
+        base,
+        table_id=str(row.table_id),
+        page_key=row.page,
+        source_filename=base.get("source_filename"),
+        source_file_id=base.get("source_file_id"),
+        batch_id=base.get("batch_id"),
+    )
 
 
 def get_for_user(
@@ -147,7 +186,7 @@ def get_for_user(
     user_email: str,
     organisation_id: uuid.UUID | None = None,
 ) -> PdfJob | None:
-    stmt = select(PdfJob).where(
+    stmt = select(PdfJob).options(defer(PdfJob.pdf_bytes)).where(
         PdfJob.job_id == job_id,
         PdfJob.user_email == user_email,
     )
@@ -167,7 +206,7 @@ def list_for_user(
     user_email: str,
     organisation_id: uuid.UUID | None = None,
 ) -> list[PdfJob]:
-    stmt = select(PdfJob).where(PdfJob.user_email == user_email)
+    stmt = select(PdfJob).options(defer(PdfJob.pdf_bytes)).where(PdfJob.user_email == user_email)
     if organisation_id is not None:
         stmt = stmt.where(
             or_(
@@ -179,6 +218,116 @@ def list_for_user(
     return list(session.scalars(stmt).all())
 
 
+def list_dashboard_job_summaries(
+    session: Session,
+    *,
+    user_email: str,
+    organisation_id: uuid.UUID | None = None,
+) -> list[dict]:
+    """Lightweight PDF job rows for Dashboard — no ``pdf_bytes``.
+
+    ``table_count`` is active ``pdf_tables`` rows (post-Continue). When that is
+    0 for a finished job, also count tables in ``result`` so empty extracts can
+    be distinguished from Preview-ready jobs that have not persisted yet.
+    """
+    from app.services.ingestion.review_tables import count_tables_in_result
+
+    stmt = (
+        select(PdfJob)
+        .options(defer(PdfJob.pdf_bytes), defer(PdfJob.result), defer(PdfJob.reviews))
+        .where(PdfJob.user_email == user_email)
+    )
+    if organisation_id is not None:
+        stmt = stmt.where(
+            or_(
+                PdfJob.organisation_id == organisation_id,
+                PdfJob.organisation_id.is_(None),
+            )
+        )
+    stmt = stmt.order_by(PdfJob.updated_at.desc().nullslast())
+    jobs = list(session.scalars(stmt).all())
+    if not jobs:
+        return []
+
+    job_ids = [j.job_id for j in jobs]
+    count_rows = session.execute(
+        select(
+            PdfTable.job_id,
+            func.count().label("table_count"),
+            func.count()
+            .filter(PdfTable.human_review_needed.is_(True))
+            .label("needs_review_count"),
+        )
+        .where(PdfTable.job_id.in_(job_ids), PdfTable.deleted_at.is_(None))
+        .group_by(PdfTable.job_id)
+    ).all()
+    counts = {
+        row.job_id: (
+            int(row.table_count or 0),
+            int(row.needs_review_count or 0),
+        )
+        for row in count_rows
+    }
+
+    # Only hydrate ``result`` for finished jobs with no persisted tables —
+    # needed to tell empty extracts apart from Preview with tables still in JSON.
+    _finished = frozenset({"done", "completed_with_errors", "failed", "error"})
+    need_result_ids = [
+        j.job_id
+        for j in jobs
+        if counts.get(j.job_id, (0, 0))[0] == 0
+        and str(j.status or "") in _finished
+    ]
+    extracted_from_result: dict[str, int] = {}
+    if need_result_ids:
+        for jid, result in session.execute(
+            select(PdfJob.job_id, PdfJob.result).where(PdfJob.job_id.in_(need_result_ids))
+        ).all():
+            extracted_from_result[str(jid)] = count_tables_in_result(result)
+
+    out: list[dict] = []
+    for job in jobs:
+        table_count, needs_review = counts.get(job.job_id, (0, 0))
+        epoch = job.created_at_epoch
+        if epoch is None and job.created_at is not None:
+            try:
+                epoch = float(job.created_at.timestamp())
+            except Exception:
+                epoch = None
+        elif epoch is not None:
+            epoch = float(epoch)
+        updated = job.updated_at
+        if table_count > 0:
+            extracted_table_count = table_count
+        elif job.job_id in extracted_from_result:
+            extracted_table_count = extracted_from_result[job.job_id]
+        else:
+            extracted_table_count = None
+        out.append(
+            {
+                "job_id": job.job_id,
+                "filename": job.filename,
+                "status": job.status or "queued",
+                "percent": int(job.percent or 0),
+                "message": job.message or "",
+                "error": job.error,
+                "grouping_status": job.grouping_status,
+                "pipeline_step": int(job.pipeline_step)
+                if job.pipeline_step is not None
+                else None,
+                "created_at": epoch,
+                "updated_at": updated.timestamp() if updated is not None else epoch,
+                "organisation_id": str(job.organisation_id)
+                if job.organisation_id
+                else None,
+                "table_count": table_count,
+                "extracted_table_count": extracted_table_count,
+                "needs_review_count": needs_review,
+            }
+        )
+    return out
+
+
 def upsert_job(
     session: Session,
     *,
@@ -187,7 +336,11 @@ def upsert_job(
     filename: Optional[str],
     status: str = "done",
 ) -> None:
-    existing = session.get(PdfJob, job_id)
+    existing = session.scalar(
+        select(PdfJob)
+        .options(defer(PdfJob.pdf_bytes))
+        .where(PdfJob.job_id == job_id)
+    )
     if existing is None:
         session.add(
             PdfJob(
@@ -206,6 +359,38 @@ def upsert_job(
     session.flush()
 
 
+def _json_safe(value: Any) -> Any:
+    """Convert pandas/numpy blanks to JSON-serializable None (recursive)."""
+    if value is None:
+        return None
+    type_name = type(value).__name__
+    if type_name in {"NAType", "NaTType", "NATypeType"}:
+        return None
+    if isinstance(value, float):
+        # Postgres JSONB rejects NaN/Inf; treat as null.
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        return value
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, (str, int, bool)):
+        return value
+    # numpy scalar → Python scalar
+    item = getattr(value, "item", None)
+    if callable(item):
+        try:
+            return _json_safe(item())
+        except Exception:
+            pass
+    try:
+        json.dumps(value)
+        return value
+    except TypeError:
+        return str(value)
+
+
 def save_working_job(
     session: Session,
     job: dict,
@@ -221,11 +406,17 @@ def save_working_job(
         if isinstance(job.get("deleted_table_ids"), list)
         else []
     )
-    result = job.get("result")
+    result = _json_safe(job.get("result"))
     org_raw = job.get("organisation_id")
     org_id = uuid.UUID(str(org_raw)) if org_raw else None
 
-    existing = session.get(PdfJob, job_id)
+    # Defer the PDF blob. Progress saves must not pull every stored file
+    # into the API process; assigning pdf_bytes below still issues the UPDATE.
+    existing = session.scalar(
+        select(PdfJob)
+        .options(defer(PdfJob.pdf_bytes))
+        .where(PdfJob.job_id == job_id)
+    )
     if existing is None:
         existing = PdfJob(job_id=job_id, user_email=job.get("user_email") or "")
         session.add(existing)
@@ -253,13 +444,18 @@ def save_working_job(
 
 
 def load_working_job(session: Session, job_id: str) -> Optional[dict]:
-    job = session.get(PdfJob, job_id)
+    job = session.scalar(
+        select(PdfJob)
+        .options(defer(PdfJob.pdf_bytes))
+        .where(PdfJob.job_id == job_id)
+    )
     return _row_to_working_job(job) if job else None
 
 
 def list_working_jobs(session: Session, user_email: str) -> list[dict]:
     stmt = (
         select(PdfJob)
+        .options(defer(PdfJob.pdf_bytes))
         .where(PdfJob.user_email == user_email)
         .order_by(
             func.coalesce(
@@ -272,10 +468,51 @@ def list_working_jobs(session: Session, user_email: str) -> list[dict]:
 
 
 def get_pdf_bytes(session: Session, job_id: str) -> Optional[bytes]:
-    job = session.get(PdfJob, job_id)
-    if not job or job.pdf_bytes is None:
+    value = session.scalar(select(PdfJob.pdf_bytes).where(PdfJob.job_id == job_id))
+    if value is None:
         return None
-    return bytes(job.pdf_bytes)
+    return bytes(value)
+
+
+def claim_next_queued_job(session: Session) -> Optional[dict]:
+    """Atomically claim the next top-level queued extraction/batch job.
+
+    Child file jobs (``reviews.__parent_batch_id`` set) are left for the batch
+    parent. Uses ``FOR UPDATE SKIP LOCKED`` so multiple workers can poll safely.
+
+    Children are excluded in SQL (not only after ``LIMIT``) so a backlog of
+    queued child rows cannot hide claimable top-level / batch jobs.
+    """
+    # JSONB `?` / has_key: child uploads stash their batch id under this key.
+    is_batch_child = PdfJob.reviews.has_key("__parent_batch_id")
+    stmt = (
+        select(PdfJob)
+        .options(defer(PdfJob.pdf_bytes))
+        .where(PdfJob.status == "queued")
+        .where(PdfJob.source_type.in_(("pdf", "excel", "csv", "batch")))
+        .where(or_(PdfJob.reviews.is_(None), ~is_batch_child))
+        .order_by(
+            func.coalesce(
+                PdfJob.created_at_epoch,
+                func.extract("epoch", PdfJob.created_at),
+            ).asc().nullslast()
+        )
+        .limit(16)
+        .with_for_update(skip_locked=True)
+    )
+    for job in session.scalars(stmt).all():
+        # Defense in depth: same rule as the SQL filter above.
+        reviews = _json_obj(job.reviews, {}) or {}
+        if isinstance(reviews, dict) and reviews.get("__parent_batch_id"):
+            continue
+        job.status = "running"
+        job.stage = "claimed"
+        job.message = "Claimed by worker"
+        job.percent = int(job.percent or 0)
+        job.updated_at = datetime.now(timezone.utc)
+        session.flush()
+        return _row_to_working_job(job)
+    return None
 
 
 def get_table_snapshot(
@@ -340,10 +577,12 @@ def set_pipeline_step(session: Session, job_id: str, step: int) -> None:
 
 
 def get_pipeline_step(session: Session, job_id: str) -> Optional[int]:
-    job = session.get(PdfJob, job_id)
-    if not job or job.pipeline_step is None:
+    value = session.scalar(
+        select(PdfJob.pipeline_step).where(PdfJob.job_id == job_id)
+    )
+    if value is None:
         return None
-    return int(job.pipeline_step)
+    return int(value)
 
 
 def persist_approved_tables(
@@ -441,8 +680,34 @@ def list_active_tables(session: Session, job_id: str) -> list[dict]:
     return [_row_to_table(r) for r in session.scalars(stmt).all()]
 
 
+def soft_delete_tables_by_table_ids(
+    session: Session,
+    *,
+    job_id: str,
+    table_ids: list[str],
+) -> int:
+    """Mark persisted ``pdf_tables`` rows deleted so Preview/Grouping stay aligned."""
+    ids = [str(tid) for tid in table_ids if tid is not None and str(tid).strip()]
+    if not ids:
+        return 0
+    result = session.execute(
+        update(PdfTable)
+        .where(
+            PdfTable.job_id == job_id,
+            PdfTable.table_id.in_(ids),
+            PdfTable.deleted_at.is_(None),
+        )
+        .values(deleted_at=func.now(), updated_at=func.now())
+    )
+    return int(result.rowcount or 0)
+
+
 def get_job(session: Session, job_id: str) -> Optional[dict]:
-    job = session.get(PdfJob, job_id)
+    job = session.scalar(
+        select(PdfJob)
+        .options(defer(PdfJob.pdf_bytes))
+        .where(PdfJob.job_id == job_id)
+    )
     if not job:
         return None
     return {

@@ -1,8 +1,9 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { ArrowRight, Check } from 'lucide-react'
+import { ArrowRight, Check, Download } from 'lucide-react'
 import Button from '../ui/Button'
+import { downloadCatalogueGroupsZip } from '../../lib/catalogueDownload'
 import { publicApiDatasetsUrl, publicMcpUrl } from '../../lib/publicUrls'
 
 // Confirmation screen after Continue to publish writes the release to Postgres.
@@ -16,13 +17,21 @@ const PUBLISH_STEPS = [
 
 const MCP_TOOLS = ['search_datasets', 'get_table', 'get_metadata']
 
-export default function Publish({ datasetLabel, metadataId, onGoDashboard, onUploadAnother, onGoCatalogue }) {
+export default function Publish({
+  datasetLabel,
+  metadataId,
+  metadataIds,
+  onGoDashboard,
+  onUploadAnother,
+  onGoCatalogue,
+}) {
   const [publishing, setPublishing] = useState(true)
   const [doneSteps, setDoneSteps] = useState(0)
   const [access, setAccess] = useState('Public')
   const [licence, setLicence] = useState('GODL — India')
   const [version, setVersion] = useState('v1')
   const [copied, setCopied] = useState(null)
+  const [downloading, setDownloading] = useState(false)
 
   useEffect(() => {
     if (!publishing) return
@@ -34,7 +43,15 @@ export default function Publish({ datasetLabel, metadataId, onGoDashboard, onUpl
     return () => clearTimeout(t)
   }, [publishing, doneSteps])
 
-  const idBase = metadataId || 'DHARA_NEW_RELEASE'
+  const sessionIds = (() => {
+    const fromList = (Array.isArray(metadataIds) ? metadataIds : [])
+      .map((id) => String(id || '').trim())
+      .filter(Boolean)
+    if (fromList.length) return [...new Set(fromList)]
+    const one = String(metadataId || '').trim()
+    return one ? [one] : []
+  })()
+  const idBase = sessionIds[0] || 'DHARA_NEW_RELEASE'
   const apiUrl = publicApiDatasetsUrl(idBase)
   const mcpUrl = publicMcpUrl()
 
@@ -42,6 +59,18 @@ export default function Publish({ datasetLabel, metadataId, onGoDashboard, onUpl
     navigator.clipboard?.writeText(text).catch(() => {})
     setCopied(label)
     setTimeout(() => setCopied(null), 1500)
+  }
+
+  const onDownload = async () => {
+    if (!sessionIds.length || downloading) return
+    setDownloading(true)
+    try {
+      await downloadCatalogueGroupsZip(sessionIds, datasetLabel || sessionIds[0])
+    } catch (err) {
+      alert(err?.message || 'Could not download this release')
+    } finally {
+      setDownloading(false)
+    }
   }
 
   const selectClass = 'h-[42px] rounded-md border border-line bg-white px-3 font-sans text-[15px] text-ink'
@@ -80,10 +109,28 @@ export default function Publish({ datasetLabel, metadataId, onGoDashboard, onUpl
           <div className="text-xs font-semibold uppercase tracking-wide text-[#4a5f3c]">{datasetLabel}</div>
           <div className="text-[19px] font-semibold text-[#3d5230]">Published to the catalogue</div>
         </div>
-        <button className="inline-flex h-10 items-center gap-1.5 rounded-md border border-[#b9cfa9] bg-white px-4 text-sm font-semibold text-[#3d5230]" onClick={onGoCatalogue}>
-          Open in catalogue
-          <ArrowRight className="h-4 w-4" strokeWidth={2} aria-hidden />
-        </button>
+        <div className="flex flex-none flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="inline-flex h-10 items-center gap-1.5 rounded-md border border-[#b9cfa9] bg-white px-4 text-sm font-semibold text-[#3d5230] disabled:opacity-50"
+            disabled={!sessionIds.length || downloading}
+            onClick={() => { void onDownload() }}
+            title={
+              !sessionIds.length
+                ? 'Release id not available yet'
+                : sessionIds.length > 1
+                  ? `Download all tables from ${sessionIds.length} groups (Metadata and NMDS included)`
+                  : 'Download tables with Metadata and NMDS sheets'
+            }
+          >
+            <Download className="h-4 w-4" strokeWidth={2} aria-hidden />
+            {downloading ? 'Preparing…' : 'Download'}
+          </button>
+          <button className="inline-flex h-10 items-center gap-1.5 rounded-md border border-[#b9cfa9] bg-white px-4 text-sm font-semibold text-[#3d5230]" onClick={onGoCatalogue}>
+            Open in catalogue
+            <ArrowRight className="h-4 w-4" strokeWidth={2} aria-hidden />
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-[repeat(auto-fit,minmax(300px,1fr))] gap-3.5">
@@ -126,7 +173,6 @@ export default function Publish({ datasetLabel, metadataId, onGoDashboard, onUpl
             <label className={fieldLabelClass}>Licence</label>
             <select className={selectClass} value={licence} onChange={(e) => setLicence(e.target.value)}>
               <option value="GODL — India">Government Open Data Licence — India</option>
-              <option value="CC BY 4.0">CC BY 4.0</option>
               <option value="Departmental terms">Departmental terms</option>
             </select>
           </div>

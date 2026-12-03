@@ -1,0 +1,10 @@
+# Keep shell scripts LF so Linux containers can exec them (CRLF → "no such file or directory").
+*.sh text eol=lf
+**/docker-entrypoint.sh text eol=lf
+
+# Gemma license bodies must hash identically (LF-only) across platforms.
+desktop/resources/licenses/* text eol=lf
+
+# Windows NSIS installers (large binaries — Git LFS)
+installers/*.exe filter=lfs diff=lfs merge=lfs -text
+installers/*.blockmap binary

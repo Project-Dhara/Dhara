@@ -59,9 +59,9 @@ modules are product configuration (not deploy env vars).
 
 | Module | Settings tab / card | Effect on the pipeline |
 |--------|---------------------|------------------------|
-| **Dataset ID configuration** | Dataset ID configuration | Prefix, separator, and statistics domain used when minting / displaying dataset IDs in Preview and publish |
+| **Dataset ID configuration** | Dataset ID configuration | Prefix, separator, and statistics domain for sequential dataset IDs (`{prefix}_{stats}_{NNNNN}`) stamped at extract and kept at publish |
 | **Metadata configuration** | Metadata configuration | Chooses **NMDS** vs **SDG** schema; marks which catalogue fields are required before submit |
-| **Classification code configuration** | Classification code configuration | Uploads concordance / code-list CSVs into Postgres for stage 7 harmonisation |
+| **Classification code configuration** | Classification code configuration | Bundled NCO 2015 plus uploaded code-list CSVs in Postgres for stage 7 harmonisation |
 | **MEITY-empanelled LLM** | LLM card | Enables reconstruction, metadata autofill, matching, and related AI proposals when a key is set |
 
 | Module | Primary stages |
@@ -90,7 +90,7 @@ Implementation notes:
 | 3 Semantic understanding | ✓ | ✓ | ✓ | Often same LLM call as reconstruction |
 | 4 Human review | ✓ | ✓ | ✓ | Console Preview (+ Dataset ID rules) |
 | 5 Vector index | ✓ | limited | ✓ | pgvector; PDF Continue indexes tables |
-| 6 Grouping | ✓ | ✓ | ✓ | Excel: title/match; PDF: embeddings + UI |
+| 6 Grouping | ✓ | ✓ | ✓ | Excel: title/match; PDF: title/SDG + steward suggestions (no OpenAI embeddings) |
 | 7 Harmonisation | ✓ | ✓ | wired | Classify + Settings classification codes |
 | 8 Transformation | design | partial | partial | Mappings stored; full transform layer planned |
 | 9 Validation | design | partial | partial | Structural checks exist; full QA planned |

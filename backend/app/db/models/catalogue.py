@@ -64,6 +64,8 @@ class Dataset(Base):
     classifications: Mapped[dict[str, Any] | None] = mapped_column(JSONB, server_default="{}")
     concepts: Mapped[list[str] | None] = mapped_column(ARRAY(Text), server_default="{}")
     age_column_keys: Mapped[dict[str, Any] | None] = mapped_column(JSONB, server_default="{}")
+    # Ordered Preview columns + header_path / raw_header_rows for catalogue ZIP.
+    columns_schema: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     source_excel: Mapped[str | None] = mapped_column(Text)
     original_excel: Mapped[str | None] = mapped_column(Text)
     user_email: Mapped[str | None] = mapped_column(Text)
@@ -111,9 +113,25 @@ class LlmApiKey(Base):
     user_email: Mapped[str] = mapped_column(Text, primary_key=True)
     provider: Mapped[str | None] = mapped_column(Text)
     api_key: Mapped[str] = mapped_column(Text, nullable=False)
+    # OpenAI-compatible base URL (e.g. http://host.docker.internal:11434/v1 for Ollama).
+    base_url: Mapped[str | None] = mapped_column(Text)
+    # Chat model id for self-hosted / override (e.g. gemma3:1b).
+    model: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class DatasetIdCounter(Base):
+    """Monotonic sequence per catalogue id stem (``DDI_DES_DEL_VS`` → 00042)."""
+
+    __tablename__ = "dataset_id_counters"
+
+    stem: Mapped[str] = mapped_column(Text, primary_key=True)
+    last_value: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

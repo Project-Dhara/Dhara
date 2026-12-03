@@ -27,7 +27,7 @@ python -c "import secrets; print(secrets.token_hex(32))"
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `ENABLE_SIGNUP` | `true` | Allow `POST /api/signup`. Set `false` in locked deploys |
-| `MCP_HTTP_AUTH` | `off` | Remote `/mcp` auth: `off` (open published reads), `jwt` (login Bearer), or `token` (`MCP_AUTH_TOKEN` only) |
+| `MCP_HTTP_AUTH` | `off` | Remote `/mcp` auth: `off` (open published reads; required for Claude URL connect), `jwt` (login Bearer), or `token` (`MCP_AUTH_TOKEN` only). Do not use `jwt` with Claude connectors until OAuth is implemented. |
 | `MCP_AUTH_TOKEN` | _(unset)_ | Optional long-lived Bearer for agents when auth is enabled |
 
 Admin provisioning: `backend/scripts/create_user.py`.
@@ -43,6 +43,12 @@ key via the `X-Llm-Api-Key` header. Server `OPENAI_API_KEY` /
 |----------|---------|
 | `EMBEDDING_DIM` | Vector width (default 1536 for common small embedding models) |
 | `EMBEDDING_MODEL` | Override embedding model if supported by code paths |
+| `LLM_BASE_URL` | OpenAI-compatible base URL for Self-hosted / Ollama (e.g. `http://host.docker.internal:11434/v1`) |
+| `LLM_MODEL` | Chat model id override (e.g. `gemma3:1b`) |
+| `DHARA_SELF_HOSTED_MODEL` | Default model when Self-hosted and no `LLM_MODEL` / Settings model |
+
+Settings → **Self-hosted** also stores `base_url` + `model` with the encrypted
+key. Desktop Compose sets `LLM_BASE_URL` when Ollama is selected at install.
 
 **Without a Settings key:** Uploads and the pipeline still work using
 heuristics. AI-assisted steps (richer PDF extraction, metadata auto-fill,
@@ -82,16 +88,10 @@ empty.
 
 ## Classification data
 
-Occupation / standards CSVs are managed in the app (**Settings → Classification
-code configuration**) and stored in Postgres. Optional local file:
-
-```text
-backend/data/nco_2015_concordance.csv
-```
-
-When present, the backend auto-registers it as **NCO 2015** in the Settings
-list (selected if nothing else is). Stewards can still upload more standards.
-The full CSV is gitignored; see `.example` for headers.
+**NCO 2015** is pre-configured from backend data and auto-registered in
+**Settings → Classification code configuration** (selected if nothing else is).
+Stewards can still upload more standards there; all standards are stored in
+Postgres.
 
 ## Health checks
 

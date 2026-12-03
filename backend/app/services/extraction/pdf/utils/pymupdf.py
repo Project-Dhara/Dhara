@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import pandas as pd
 import pymupdf
 
-from app.services.llm_prompts import CPU_WORKERS, TEXT_MIN_CHARS
+from app.services.llm_prompts import CPU_WORKERS, EXTRACT_CHUNK_PAGES, TEXT_MIN_CHARS
 from app.services.extraction.pdf.utils.workers import extract_pymupdf_chunk
 
 
@@ -44,8 +44,14 @@ def classify_pages(pdf_path: Path, min_chars: int = TEXT_MIN_CHARS) -> tuple[Lis
 
 # ── Stage 2: extract tables ──────────────────────────────────────────────
 
-def chunk_list(lst: List[int], n_chunks: int, seed: int = 0) -> List[List[int]]:
-    """Shuffle (deterministically) then split into n_chunks contiguous pieces.
+def chunk_list(
+    lst: List[int],
+    n_chunks: int,
+    seed: int = 0,
+    *,
+    max_chunk_size: Optional[int] = None,
+) -> List[List[int]]:
+    """Shuffle (deterministically) then split into chunks.
 
     This PDF's expensive-to-parse pages recur at a near-constant spacing
     (~16 pages apart -- one per state/section, presumably). Plain round-robin
@@ -54,15 +60,23 @@ def chunk_list(lst: List[int], n_chunks: int, seed: int = 0) -> List[List[int]]:
     the same worker because their positions in the page list all happened to
     share the same remainder mod 8. Shuffling first breaks any alignment
     between a periodic cost pattern and the chunk boundaries, however many
-    workers are used."""
+    workers are used.
+
+    ``max_chunk_size`` caps pages per task so progress updates more often and
+    less work is lost when a worker is OOM-killed.
+    """
     import random
 
-    n_chunks = max(1, min(n_chunks, len(lst)))
     if not lst:
         return []
     shuffled = lst[:]
     random.Random(seed).shuffle(shuffled)
-    size = (len(shuffled) + n_chunks - 1) // n_chunks
+
+    if max_chunk_size and max_chunk_size > 0:
+        size = max_chunk_size
+    else:
+        n_chunks = max(1, min(n_chunks, len(shuffled)))
+        size = (len(shuffled) + n_chunks - 1) // n_chunks
     return [shuffled[i:i + size] for i in range(0, len(shuffled), size)]
 
 
@@ -82,15 +96,16 @@ def extract_all_tables(pdf_path: Path, pages: List[int], n_workers: int = CPU_WO
     workers = max(1, n_workers)
     attempt = 0
     max_attempts = 4
+    chunk_pages = max(1, EXTRACT_CHUNK_PAGES)
 
     while remaining and attempt < max_attempts:
         attempt += 1
-        chunks = chunk_list(remaining, workers)
+        chunks = chunk_list(remaining, workers, max_chunk_size=chunk_pages)
         if not chunks:
             break
 
         pool_broke = False
-        with ProcessPoolExecutor(max_workers=len(chunks)) as pool:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
             futures = {pool.submit(extract_pymupdf_chunk, str(pdf_path), chunk): chunk for chunk in chunks}
             for future in as_completed(futures):
                 chunk = futures[future]
@@ -117,6 +132,8 @@ def extract_all_tables(pdf_path: Path, pages: List[int], n_workers: int = CPU_WO
                 f"{len(remaining)} remaining page(s)")
             break
         workers = max(1, workers // 2)
+        # Smaller chunks on retry so less work is discarded if it crashes again.
+        chunk_pages = max(1, chunk_pages // 2)
         log(f"[extract] retrying {len(remaining)} remaining page(s) with {workers} worker(s)")
 
     return all_tables
@@ -133,18 +150,27 @@ def filter_candidate_pages(pages_grouped: Dict[int, List[Dict[str, Any]]]) -> Di
 
     Drops text-only false positives (prose misread as tables) while retaining
     real grids whose lines are too light/partial for lines_strict alone.
-    Also drops chart/figure false positives (wide numeric crumb grids).
+    Also drops chart/figure false positives (wide numeric crumb grids),
+    Highlights-style bullet lists, and contents / list-of-tables / index pages.
     """
     from app.services.extraction.pdf.confidence_validation.table_confidence import (
+        looks_like_bullet_list_candidate,
         looks_like_chart_candidate,
+        looks_like_toc_or_index_candidate,
     )
 
     out: Dict[int, List[Dict[str, Any]]] = {}
     for page_num, candidates in pages_grouped.items():
-        kept = [
-            c for c in candidates
-            if not looks_like_chart_candidate(c.get("df"), bbox=c.get("bbox"))[0]
-        ]
+        kept = []
+        for c in candidates:
+            df = c.get("df")
+            if looks_like_chart_candidate(df, bbox=c.get("bbox"))[0]:
+                continue
+            if looks_like_bullet_list_candidate(df)[0]:
+                continue
+            if looks_like_toc_or_index_candidate(df)[0]:
+                continue
+            kept.append(c)
         if any(
             str(c.get("method") or "") in ("pymupdf_lines_strict", "pymupdf_lines")
             for c in kept
@@ -211,6 +237,32 @@ def _candidate_grid_score(cand: Dict[str, Any]) -> Tuple[int, int, int]:
     return (n_cols, n_rows * n_cols, method_bonus)
 
 
+def _cell_nonempty(v: Any) -> bool:
+    if v is None:
+        return False
+    if isinstance(v, float) and pd.isna(v):
+        return False
+    s = str(v).strip()
+    return bool(s) and s.lower() not in {"nan", "none", "<na>"}
+
+
+def _candidate_fill_density(cand: Dict[str, Any]) -> float:
+    """Share of non-empty cells — phantom-wide grids score much lower."""
+    df = cand.get("df")
+    if df is None or getattr(df, "empty", True):
+        return 0.0
+    n_rows, n_cols = int(df.shape[0]), int(df.shape[1])
+    total = n_rows * n_cols
+    if total <= 0:
+        return 0.0
+    filled = 0
+    for i in range(n_cols):
+        for v in df.iloc[:, i].tolist():
+            if _cell_nonempty(v):
+                filled += 1
+    return filled / total
+
+
 def _is_substantially_richer(challenger: Dict[str, Any], incumbent: Dict[str, Any]) -> bool:
     """True when challenger is clearly the full table and incumbent a fragment.
 
@@ -220,10 +272,20 @@ def _is_substantially_richer(challenger: Dict[str, Any], incumbent: Dict[str, An
     """
     sc = _candidate_grid_score(challenger)
     si = _candidate_grid_score(incumbent)
-    if sc[0] >= si[0] + 3 and sc[1] > si[1]:
-        return True
+    dens_c = _candidate_fill_density(challenger)
+    dens_i = _candidate_fill_density(incumbent)
+    # Wider + emptier = bisected/phantom columns (land-use 29-col lines vs
+    # clean 18-col lines_strict). Require density to stay within ~10%.
+    if sc[0] > si[0] and dens_c + 0.02 < dens_i * 0.9:
+        return False
+    # Extra columns only count when they add real cells. A looser strategy
+    # that bisects the same ruled cells (Wet in one column, its values in the
+    # next) is wider on paper but not a fuller table — and it must not replace
+    # a clean lines_strict grid.
+    if sc[0] >= si[0] + 3 and sc[1] >= si[1] * 1.35 and sc[1] > si[1]:
+        return dens_c + 0.02 >= dens_i * 0.9
     if sc[0] > si[0] and sc[1] >= max(si[1] * 2, si[1] + 20):
-        return True
+        return dens_c + 0.02 >= dens_i * 0.9
     if sc[0] == si[0] and sc[1] >= si[1] * 2 + 10:
         return True
     return False
@@ -259,17 +321,22 @@ def dedupe_candidates_by_bbox(
         method = str(cand.get("method") or "")
         # Text strategy that overlaps already-kept ruled regions = merge artifact
         # unless it is the only hit (handled below via richness).
+        page = cand.get("page")
         if method == "pymupdf_text" and kept:
             ruled_hits = sum(
                 1 for prev in kept
-                if str(prev.get("method") or "").startswith("pymupdf_lines")
+                if prev.get("page") == page
+                and str(prev.get("method") or "").startswith("pymupdf_lines")
                 and _bboxes_same_table(bb, prev.get("bbox"))
             )
             if ruled_hits >= 1:
                 continue
+        # Same-page bbox overlap only — identical margins on page N+1 are a
+        # new table, not a strategy duplicate of page N.
         conflicts = [
             i for i, prev in enumerate(kept)
-            if _bboxes_same_table(bb, prev.get("bbox"))
+            if prev.get("page") == page
+            and _bboxes_same_table(bb, prev.get("bbox"))
         ]
         if not conflicts:
             kept.append(cand)
@@ -315,8 +382,9 @@ def _dataframe_numeric_fill_ratio(df: pd.DataFrame) -> float:
         return 0.0
     cells = 0
     numeric = 0
-    for col in df.columns:
-        for v in df[col].tolist():
+    # Position-based: df[col] is a DataFrame (no .tolist) when headers duplicate.
+    for i in range(int(df.shape[1])):
+        for v in df.iloc[:, i].tolist():
             cells += 1
             s = str(v).strip() if v is not None else ""
             if not s or s.lower() in {"none", "nan", "null"}:
@@ -570,12 +638,14 @@ def run_pdf_extraction(
             "extract", 10 + int(35 * done / total), f"Extracted {done}/{total} page(s)"
         ),
     )
-    progress("extract", 45, f"{len(all_tables)} table candidate(s) found")
+    progress("extract", 42, f"{len(all_tables)} table candidate(s) found — filtering & merging")
 
     pages_grouped = filter_candidate_pages(group_by_page(all_tables))
     pages_grouped = resolve_dual_column_pages(pdf_path, pages_grouped, page_text)
     from app.services.extraction.pdf.confidence_validation.table_confidence import (
         build_pdf_outline_index,
     )
+    progress("extract", 44, "Building document outline index")
     outline_index = build_pdf_outline_index(pdf_path)
+    progress("extract", 45, f"{len(pages_grouped)} page(s) with ruled table candidates")
     return pages_grouped, page_text, outline_index

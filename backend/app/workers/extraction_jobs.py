@@ -22,6 +22,12 @@ logger = logging.getLogger(__name__)
 _pdf_jobs: Dict[str, Dict[str, Any]] = {}
 _pdf_jobs_lock = threading.Lock()
 
+# Statuses the API may still hold after a separate worker has advanced Postgres.
+_IN_FLIGHT_STATUSES = frozenset({"queued", "running"})
+_TERMINAL_STATUSES = frozenset(
+    {"done", "completed_with_errors", "error", "failed", "cancelled"}
+)
+
 
 def _save_pdf_job(
     job: Dict[str, Any],
@@ -69,24 +75,82 @@ def _get_pdf_bytes(job_id: str) -> Optional[bytes]:
         return None
 
 
+def _should_replace_cached_job(cached: Dict[str, Any], fresh: Dict[str, Any]) -> bool:
+    """True when Postgres is ahead of (or equal for progress) this process cache.
+
+    Keeps in-process inline runners authoritative when their memory percent is
+    higher than the last flushed DB row.
+    """
+    cached_status = str(cached.get("status") or "")
+    fresh_status = str(fresh.get("status") or "")
+    if fresh_status in _TERMINAL_STATUSES and cached_status in _IN_FLIGHT_STATUSES:
+        return True
+    if fresh_status in _TERMINAL_STATUSES and cached_status in _TERMINAL_STATUSES:
+        # Prefer the DB snapshot once finished (includes result payload).
+        return True
+    if cached_status not in _IN_FLIGHT_STATUSES:
+        return False
+    fresh_pct = int(fresh.get("percent") or 0)
+    cached_pct = int(cached.get("percent") or 0)
+    if fresh_pct > cached_pct:
+        return True
+    if fresh_pct < cached_pct:
+        return False
+    # Same percent: adopt DB when stage/message advanced (e.g. claimed → classify).
+    return (fresh.get("stage") or "") != (cached.get("stage") or "") or (
+        fresh_status != cached_status
+    )
+
+
 def _get_pdf_job(job_id: str) -> Optional[Dict[str, Any]]:
-    """Prefer in-memory job; fall back to Postgres after a process restart."""
+    """Return job state, refreshing from Postgres when this process is stale.
+
+    Upload routes cache a ``queued`` row in-process. A separate ``job_worker``
+    advances status only in its own memory + Postgres. Status polls must reload
+    in-flight rows so the Console stepper sees progress and completion.
+    """
     job = _pdf_jobs.get(job_id)
-    if job is not None:
+    if job is None:
+        job = _load_pdf_job(job_id)
+        if job is not None:
+            _pdf_jobs[job_id] = job
         return job
-    job = _load_pdf_job(job_id)
-    if job is not None:
-        _pdf_jobs[job_id] = job
+
+    if str(job.get("status") or "") not in _IN_FLIGHT_STATUSES:
+        return job
+
+    fresh = _load_pdf_job(job_id)
+    if fresh is None:
+        return job
+    if _should_replace_cached_job(job, fresh):
+        # Preserve process-local keys the durable row does not carry.
+        for key in ("parent_batch_id", "dataset_id_config", "user_id"):
+            if key in job and key not in fresh:
+                fresh[key] = job[key]
+        _pdf_jobs[job_id] = fresh
+        return fresh
     return job
 
 
 def _hydrate_user_pdf_jobs(user_email: str) -> None:
-    """Ensure this user's Postgres jobs are present in the in-memory cache."""
+    """Ensure this user's Postgres jobs are present in the in-memory cache.
+
+    Also replaces in-flight cache entries when Postgres has moved on (worker).
+    """
     for job in _list_pdf_jobs_for_user(user_email):
         jid = job.get("job_id")
         if not jid:
             continue
-        if jid not in _pdf_jobs:
+        cached = _pdf_jobs.get(jid)
+        if cached is None:
+            _pdf_jobs[jid] = job
+            continue
+        if str(cached.get("status") or "") in _IN_FLIGHT_STATUSES and _should_replace_cached_job(
+            cached, job
+        ):
+            for key in ("parent_batch_id", "dataset_id_config", "user_id"):
+                if key in cached and key not in job:
+                    job[key] = cached[key]
             _pdf_jobs[jid] = job
 
 
@@ -102,8 +166,32 @@ def _pdf_job_public(job: Dict[str, Any]) -> Dict[str, Any]:
     meta = batch_meta_from_result(job.get("result"))
     batch_files = job.get("batch_files") or meta.get("batch_files")
     if batch_files:
-        public["batch_files"] = batch_files
+        enriched = []
+        lead_running = None
+        for f in batch_files:
+            entry = dict(f)
+            if entry.get("status") == "running":
+                child = _pdf_jobs.get(entry.get("file_job_id") or "")
+                if child is None and entry.get("file_job_id"):
+                    child = _get_pdf_job(entry["file_job_id"])
+                if child:
+                    entry["stage"] = child.get("stage")
+                    entry["percent"] = child.get("percent")
+                    entry["message"] = child.get("message")
+                    if lead_running is None:
+                        lead_running = entry
+            enriched.append(entry)
+        public["batch_files"] = enriched
         public["is_batch"] = True
+        # Drive the processing stepper from an active child so batch UI
+        # reflects real pipeline stages (not a stuck parent "extract").
+        if public.get("status") == "running" and lead_running:
+            if lead_running.get("stage"):
+                public["stage"] = lead_running["stage"]
+            if lead_running.get("percent") is not None:
+                public["percent"] = lead_running["percent"]
+            if lead_running.get("message"):
+                public["message"] = lead_running["message"]
     status = job.get("status")
     if status in ("done", "completed_with_errors") and job.get("result") is not None:
         tables = _pdf_tables_from_job(job)
@@ -115,6 +203,12 @@ def _pdf_job_public(job: Dict[str, Any]) -> Dict[str, Any]:
 
 
 _SUFFIX_BY_TYPE = {"pdf": ".pdf", "excel": ".xlsx", "csv": ".csv"}
+# Source types whose raw upload bytes are kept on pdf_jobs.pdf_bytes (Postgres).
+_RETAIN_SOURCE_TYPES = frozenset({"pdf", "csv", "excel"})
+
+
+def _should_retain_file_bytes(source_type: str, *, retain_flag: bool = False) -> bool:
+    return source_type in _RETAIN_SOURCE_TYPES or retain_flag
 
 
 def queue_extraction_job(
@@ -134,16 +228,21 @@ def queue_extraction_job(
     from app.services.ingestion.table_ids import normalize_dataset_id_config
 
     id_cfg = normalize_dataset_id_config(dataset_id_config)
+    retain = _should_retain_file_bytes(source_type, retain_flag=persist_file_bytes)
     with _pdf_jobs_lock:
         reviews: Dict[str, Any] = {"__dataset_id_config": id_cfg}
-        if persist_file_bytes:
+        if retain:
             reviews["__retain_file_bytes"] = True
+        # Persist parent link inside reviews so a separate worker process can
+        # skip child file jobs (the batch parent owns them).
+        if parent_batch_id:
+            reviews["__parent_batch_id"] = parent_batch_id
         _pdf_jobs[job_id] = {
             "job_id": job_id,
             "status": "queued",
             "stage": "queued",
             "percent": 0,
-            "message": "Queued",
+            "message": "Waiting for extraction worker",
             "filename": filename,
             "user_email": user_email,
             "organisation_id": organisation_id,
@@ -157,14 +256,16 @@ def queue_extraction_job(
             "parent_batch_id": parent_batch_id,
             "dataset_id_config": id_cfg,
         }
-        store_bytes = file_bytes if (source_type == "pdf" or persist_file_bytes) else None
+        store_bytes = file_bytes if retain else None
         _save_pdf_job(_pdf_jobs[job_id], pdf_bytes=store_bytes)
 
 
-def _resolve_job_api_key(
+def _resolve_job_llm_creds(
     job_id: str, legacy_api_key: Optional[str] = None
-) -> Optional[str]:
-    """Decrypt the job owner's stored LLM key at run time (DB is source of truth)."""
+):
+    """Decrypt the job owner's stored LLM credentials (DB is source of truth)."""
+    from app.services.credentials.service import LlmCredentials
+
     job = _get_pdf_job(job_id)
     user_email = (job or {}).get("user_email") if job else None
     if user_email:
@@ -172,11 +273,9 @@ def _resolve_job_api_key(
             from app.services.credentials import service as credentials_service
 
             with session_scope() as session:
-                key, _provider = credentials_service.resolve_for_user(
-                    session, user_email
-                )
-            if key:
-                return key
+                creds = credentials_service.resolve_for_user(session, user_email)
+            if creds.api_key:
+                return creds
         except Exception as e:
             logger.warning(
                 "could not resolve LLM key for job %s (%s): %s",
@@ -184,7 +283,81 @@ def _resolve_job_api_key(
                 user_email,
                 e,
             )
-    return (legacy_api_key or "").strip() or None
+    legacy = (legacy_api_key or "").strip() or None
+    if legacy:
+        return LlmCredentials(legacy, None)
+    return LlmCredentials(None, None)
+
+
+def _resolve_job_api_key(
+    job_id: str, legacy_api_key: Optional[str] = None
+) -> Optional[str]:
+    """Backward-compatible helper: API key only."""
+    return _resolve_job_llm_creds(job_id, legacy_api_key).api_key
+
+
+class JobCancelled(Exception):
+    """Raised when the user cancels an in-flight extraction job."""
+
+
+def _job_is_cancelled(job: Optional[Dict[str, Any]]) -> bool:
+    return bool(job) and str(job.get("status") or "") == "cancelled"
+
+
+def cancel_extraction_job(job_id: str) -> Optional[Dict[str, Any]]:
+    """Mark a job (and batch children) cancelled. Cooperative stop via progress.
+
+    Returns the updated public job dict, or None if missing.
+    """
+    from app.services.ingestion.review_tables import batch_meta_from_result
+
+    with _pdf_jobs_lock:
+        job = _get_pdf_job(job_id)
+        if job is None:
+            return None
+        status = str(job.get("status") or "")
+        if status in ("done", "completed_with_errors", "error", "failed", "cancelled"):
+            return _pdf_job_public(job)
+
+        job.update(
+            status="cancelled",
+            stage="cancelled",
+            message="Cancelled by user",
+            error=None,
+        )
+        _save_pdf_job(job, clear_pdf_bytes=True)
+
+        # Cancel child file jobs for multi-file batches.
+        meta = batch_meta_from_result(job.get("result"))
+        batch_files = job.get("batch_files") or meta.get("batch_files") or []
+        for entry in batch_files:
+            child_id = entry.get("file_job_id")
+            if not child_id:
+                continue
+            child = _get_pdf_job(child_id)
+            if not child:
+                continue
+            child_status = str(child.get("status") or "")
+            if child_status in (
+                "done",
+                "completed_with_errors",
+                "error",
+                "failed",
+                "cancelled",
+            ):
+                continue
+            child.update(
+                status="cancelled",
+                stage="cancelled",
+                message="Cancelled by user",
+                error=None,
+            )
+            _save_pdf_job(child, clear_pdf_bytes=True)
+            entry["status"] = "cancelled"
+        if batch_files:
+            job["batch_files"] = batch_files
+            _save_pdf_job(job)
+        return _pdf_job_public(job)
 
 
 def _run_extraction_job(
@@ -198,21 +371,34 @@ def _run_extraction_job(
     ``api_key`` is a legacy fallback when the job has no ``user_email``; the
     worker prefers the decrypted key from Postgres for the job owner.
     """
+    # Worker processes start cold — hydrate the durable row into the local cache.
+    with _pdf_jobs_lock:
+        if job_id not in _pdf_jobs:
+            loaded = _load_pdf_job(job_id)
+            if loaded is not None:
+                _pdf_jobs[job_id] = loaded
+        if _job_is_cancelled(_pdf_jobs.get(job_id)):
+            return
+
     last_flush = {"stage": None, "bucket": -1}
-    resolved_key = _resolve_job_api_key(job_id, api_key)
+    creds = _resolve_job_llm_creds(job_id, api_key)
+    resolved_key = creds.api_key
 
     def on_progress(stage: str, percent: int, message: str) -> None:
         with _pdf_jobs_lock:
             job = _pdf_jobs.get(job_id)
-            if job is not None:
-                job.update(
-                    status="running", stage=stage, percent=percent, message=message
-                )
-                bucket = int(percent) // 10
-                if stage != last_flush["stage"] or bucket != last_flush["bucket"]:
-                    last_flush["stage"] = stage
-                    last_flush["bucket"] = bucket
-                    _save_pdf_job(job)
+            if job is None:
+                return
+            if _job_is_cancelled(job):
+                raise JobCancelled()
+            job.update(
+                status="running", stage=stage, percent=percent, message=message
+            )
+            bucket = int(percent) // 10
+            if stage != last_flush["stage"] or bucket != last_flush["bucket"]:
+                last_flush["stage"] = stage
+                last_flush["bucket"] = bucket
+                _save_pdf_job(job)
 
     suffix = _SUFFIX_BY_TYPE.get(source_type, ".bin")
     tmp_path: Optional[pathlib.Path] = None
@@ -223,29 +409,56 @@ def _run_extraction_job(
         display_filename = None
         with _pdf_jobs_lock:
             live = _pdf_jobs.get(job_id)
+            if _job_is_cancelled(live):
+                return
             if live:
                 display_filename = live.get("filename")
-        result = run_upload_pipeline(
-            tmp_path,
-            source_type,
-            api_key=resolved_key,
-            on_progress=on_progress,
-            display_filename=display_filename,
-        )
+        from app.services.llm_client import llm_credentials_context
+
+        with llm_credentials_context(
+            resolved_key,
+            provider=creds.provider,
+            base_url=creds.base_url,
+            model=creds.model,
+        ):
+            result = run_upload_pipeline(
+                tmp_path,
+                source_type,
+                api_key=resolved_key,
+                on_progress=on_progress,
+                display_filename=display_filename,
+            )
         with _pdf_jobs_lock:
             job = _pdf_jobs.get(job_id)
-            if job is not None:
-                from app.services.ingestion.table_ids import (
-                    assign_table_ids_to_result,
-                    dataset_id_config_from_job,
-                )
+            if job is None or _job_is_cancelled(job):
+                return
+            from app.services.ingestion.table_ids import (
+                assign_table_ids_to_result,
+                dataset_id_config_from_job,
+            )
 
-                assign_table_ids_to_result(
-                    result,
-                    config=dataset_id_config_from_job(job),
-                    default_filename=job.get("filename"),
-                    default_source_type=source_type,
+            assign_table_ids_to_result(
+                result,
+                config=dataset_id_config_from_job(job),
+                default_filename=job.get("filename"),
+                default_source_type=source_type,
+            )
+            from app.services.ingestion.review_tables import count_tables_in_result
+
+            n_tables = count_tables_in_result(result)
+            if n_tables == 0:
+                no_tables_msg = (
+                    "No tables were extracted — upload another file or try again"
                 )
+                job.update(
+                    status="failed",
+                    stage="failed",
+                    percent=100,
+                    message=no_tables_msg,
+                    error=no_tables_msg,
+                    result=result,
+                )
+            else:
                 job.update(
                     status="done",
                     stage="done",
@@ -253,12 +466,19 @@ def _run_extraction_job(
                     message="Complete",
                     result=result,
                 )
-                retain = bool((job.get("reviews") or {}).get("__retain_file_bytes"))
-                # Always keep source PDF bytes so review snapshots can be rendered
-                # and re-opened later (Excel/CSV stay opt-in via __retain_file_bytes).
-                pdf_store_bytes = file_bytes if (source_type == "pdf" or retain) else None
-                _save_pdf_job(job, pdf_bytes=pdf_store_bytes)
+            retain = bool((job.get("reviews") or {}).get("__retain_file_bytes"))
+            # Keep PDF/CSV/Excel source bytes so the original workbook/file can
+            # be re-opened later (batch jobs also set __retain_file_bytes).
+            pdf_store_bytes = (
+                file_bytes
+                if _should_retain_file_bytes(source_type, retain_flag=retain)
+                else None
+            )
+            _save_pdf_job(job, pdf_bytes=pdf_store_bytes)
         if source_type == "pdf" and file_bytes and result:
+            with _pdf_jobs_lock:
+                if _job_is_cancelled(_pdf_jobs.get(job_id)):
+                    return
             try:
                 from app.services.extraction.pdf.snapshots import persist_job_snapshots
 
@@ -267,11 +487,35 @@ def _run_extraction_job(
                 logger.warning(
                     "could not pre-render PDF snapshots for job %s: %s", job_id, e
                 )
+        # Files added via "Upload additional" while this extract was still
+        # running are parked until now — promote to batch and resume.
+        try:
+            from app.workers.upload_batches import finalize_pending_appends
+            from app.services.jobs.enqueue import dispatch_batch_resume
+
+            if finalize_pending_appends(job_id):
+                dispatch_batch_resume(job_id)
+        except Exception as e:
+            logger.warning(
+                "could not finalize pending appends for job %s: %s", job_id, e
+            )
+    except JobCancelled:
+        logger.info("Extraction job %s cancelled by user", job_id)
+        with _pdf_jobs_lock:
+            job = _pdf_jobs.get(job_id)
+            if job is not None and not _job_is_cancelled(job):
+                job.update(
+                    status="cancelled",
+                    stage="cancelled",
+                    message="Cancelled by user",
+                    error=None,
+                )
+                _save_pdf_job(job, clear_pdf_bytes=True)
     except Exception as e:
         print(f"Extraction job {job_id} ({source_type}) failed: {e}")
         with _pdf_jobs_lock:
             job = _pdf_jobs.get(job_id)
-            if job is not None:
+            if job is not None and not _job_is_cancelled(job):
                 job.update(status="error", message=f"Failed: {e}", error=str(e))
                 _save_pdf_job(job, clear_pdf_bytes=True)
     finally:
@@ -323,9 +567,34 @@ def _pdf_table_sort_key(table_id: str) -> Tuple[Any, int]:
 
 
 def _pdf_tables_from_job(job: Dict[str, Any]) -> list:
-    from app.services.ingestion.review_tables import flatten_job_result_to_review_tables
+    from app.db.repositories import pdf_jobs as pdf_jobs_repo
+    from app.services.ingestion.review_tables import (
+        flatten_job_result_to_review_tables,
+        merge_persisted_with_result_provenance,
+    )
+    from app.services.ingestion.table_ids import ensure_sequential_dataset_ids_on_job
 
-    return flatten_job_result_to_review_tables(job)
+    # Upgrade legacy page/filename locators to ``{prefix}_{stats}_{NNNNN}`` once.
+    if ensure_sequential_dataset_ids_on_job(job):
+        _save_pdf_job(job)
+    result_tables = flatten_job_result_to_review_tables(job)
+    job_id = job.get("job_id")
+    if not job_id:
+        return result_tables
+    # After Continue (or when extraction JSON is missing), ``pdf_tables`` is the
+    # durable store for Preview reopen — covers PDF and Excel/CSV alike.
+    try:
+        with session_scope() as session:
+            persisted = pdf_jobs_repo.list_active_tables(session, job_id)
+    except Exception:
+        persisted = []
+    if persisted:
+        return merge_persisted_with_result_provenance(
+            persisted,
+            job,
+            result_tables=result_tables,
+        )
+    return result_tables
 
 
 def _pdf_merged_tables_for_job(job: Dict[str, Any]) -> list:

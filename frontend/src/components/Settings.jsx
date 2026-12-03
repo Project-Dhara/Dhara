@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { CheckCircle2, Clock } from 'lucide-react'
 import Button from './ui/Button'
 import { METADATA_COLUMNS } from './console/MetadataSheetGrid'
@@ -18,12 +18,539 @@ import {
 import { SDG_CONCEPT_TEMPLATE } from '../lib/sdgConcepts'
 import { withAuthHeaders } from '../lib/auth'
 import FileUpload from './FileUpload'
+import GemmaTermsDialog from './GemmaTermsDialog'
 
 const PROVIDERS = [
   { value: 'openai', label: 'OpenAI' },
   { value: 'self-hosted', label: 'Self-hosted' },
 ]
 const ROLES = ['Administrator', 'Data Steward', 'Data User']
+
+function LicensesCard() {
+  const [status, setStatus] = useState(null)
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const [note, setNote] = useState('')
+
+  const refresh = useCallback(async () => {
+    try {
+      const s = await window.dharaDesktop?.gemma?.termsStatus?.()
+      setStatus(s || null)
+    } catch {
+      setStatus(null)
+    }
+  }, [])
+
+  useEffect(() => {
+    void refresh()
+  }, [refresh])
+
+  if (!window.dharaDesktop?.gemma) return null
+
+  const accepted = Boolean(status?.accepted)
+  const declined = Boolean(status?.declined)
+
+  return (
+    <div className="flex flex-col gap-[18px] rounded-2xl border border-line/90 bg-surface p-6">
+      <div className="flex flex-col gap-1">
+        <div className="text-[16px] font-semibold tracking-tight text-ink">Licenses</div>
+        <div className="text-sm text-ink-soft">
+          Dhara is Apache-2.0. EmbeddingGemma and optional local Gemma chat require Google&apos;s Gemma
+          Terms of Use and Prohibited Use Policy.
+        </div>
+      </div>
+      {declined && !accepted ? (
+        <div className="rounded-lg border border-[#f3c98b] bg-[#fffaf1] px-3 py-2 text-[13px] text-[#8a5a12]">
+          You declined Gemma terms. NCO matching stays keyword-only until you accept.
+        </div>
+      ) : null}
+      <div className="text-[13px] text-ink-soft">
+        Status:{' '}
+        <span className="font-semibold text-ink">
+          {accepted ? 'Accepted' : declined ? 'Declined' : 'Not accepted'}
+        </span>
+      </div>
+      <div className="flex flex-wrap gap-3">
+        <Button
+          variant="secondary"
+          onClick={() => {
+            setDialogOpen(true)
+            setNote('')
+          }}
+        >
+          {accepted ? 'View Gemma terms' : 'Review & accept Gemma terms'}
+        </Button>
+        <Button
+          variant="secondary"
+          onClick={() => void window.dharaDesktop?.gemma?.openExternalTerms?.('terms')}
+        >
+          Open terms online
+        </Button>
+      </div>
+      {note ? <div className="text-[13px] text-ink-soft">{note}</div> : null}
+      <GemmaTermsDialog
+        open={dialogOpen}
+        status={status}
+        allowDecline={!accepted}
+        onAccepted={() => {
+          setDialogOpen(false)
+          setNote('Gemma terms accepted. Semantic NCO will load on the next match.')
+          void refresh()
+        }}
+        onDeclined={() => {
+          setDialogOpen(false)
+          setNote('Gemma terms declined.')
+          void refresh()
+        }}
+      />
+    </div>
+  )
+}
+
+function DesktopSupportCard({ fieldLabelClass: _fieldLabelClass }) {
+  const [diagNote, setDiagNote] = useState('')
+
+  return (
+    <div className="flex flex-col gap-[18px] rounded-2xl border border-line/90 bg-surface p-6">
+      <div className="flex flex-col gap-1">
+        <div className="text-[16px] font-semibold tracking-tight text-ink">Desktop help</div>
+        <div className="text-sm text-ink-soft">
+          Cloud API keys are recommended. Local Ollama is optional and starts only when you use a local
+          model. Prefer about 1.2 GB free RAM before large PDF jobs.
+        </div>
+      </div>
+      <div className="flex flex-wrap gap-3">
+        <Button
+          variant="secondary"
+          onClick={() => { void window.dharaDesktop?.openLogsFolder?.() }}
+        >
+          Open logs folder
+        </Button>
+        <Button
+          variant="secondary"
+          onClick={async () => {
+            try {
+              await window.dharaDesktop?.copyDiagnostics?.()
+              setDiagNote('Diagnostics copied to the clipboard.')
+            } catch {
+              setDiagNote('Could not copy diagnostics.')
+            }
+          }}
+        >
+          Copy diagnostics
+        </Button>
+      </div>
+      {diagNote ? <div className="text-[13px] text-ink-soft">{diagNote}</div> : null}
+    </div>
+  )
+}
+
+const LOCAL_MODEL_FALLBACK = {
+  modelId: 'gemma3:1b',
+  baseUrl: 'http://127.0.0.1:11434/v1',
+  approxSizeLabel: '~800 MB',
+}
+
+/**
+ * Desktop-only guided flow for optional Gemma 3 1B via bundled (or system) Ollama.
+ * Never auto-saves LLM credentials — only fills the form on explicit click.
+ */
+const OLLAMA_IPC_TIMEOUT_MS = 20000
+
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms)
+    }),
+  ])
+}
+
+function LocalModelCard({ applyLocalModel }) {
+  const [status, setStatus] = useState(null)
+  const [checking, setChecking] = useState(true)
+  const [starting, setStarting] = useState(false)
+  const [pull, setPull] = useState(null)
+  const [confirmPull, setConfirmPull] = useState(false)
+  const [testNote, setTestNote] = useState('')
+  const [testing, setTesting] = useState(false)
+  const [fillNote, setFillNote] = useState('')
+  const [termsStatus, setTermsStatus] = useState(null)
+  const [termsDialogOpen, setTermsDialogOpen] = useState(false)
+  const pendingPullAfterAccept = useRef(false)
+
+  const defaults = status?.defaults || LOCAL_MODEL_FALLBACK
+  const modelId = defaults.modelId || LOCAL_MODEL_FALLBACK.modelId
+  const bundled = Boolean(status?.bundled)
+
+  /** Probe only — does not spawn Ollama (keeps Settings responsive). */
+  const refreshStatus = useCallback(async () => {
+    setChecking(true)
+    try {
+      const s = await withTimeout(
+        Promise.resolve(window.dharaDesktop?.ollama?.status?.()),
+        OLLAMA_IPC_TIMEOUT_MS,
+        'Ollama status',
+      )
+      setStatus(s || null)
+    } catch (err) {
+      setStatus((prev) => prev || {
+        reachable: false,
+        bundled: true,
+        error: err instanceof Error ? err.message : 'Could not check Ollama status.',
+        defaults: LOCAL_MODEL_FALLBACK,
+      })
+    } finally {
+      setChecking(false)
+    }
+  }, [])
+
+  /** Explicit start — may spawn bundled ollama serve. */
+  const startOllama = useCallback(async () => {
+    setStarting(true)
+    setChecking(true)
+    try {
+      const ensureFn = window.dharaDesktop?.ollama?.ensure
+      const s = await withTimeout(
+        Promise.resolve(
+          typeof ensureFn === 'function'
+            ? ensureFn()
+            : window.dharaDesktop?.ollama?.status?.(),
+        ),
+        OLLAMA_IPC_TIMEOUT_MS,
+        'Starting Ollama',
+      )
+      setStatus(s || null)
+    } catch (err) {
+      setStatus((prev) => ({
+        ...(prev || {}),
+        reachable: false,
+        bundled: prev?.bundled ?? true,
+        defaults: prev?.defaults || LOCAL_MODEL_FALLBACK,
+        error: err instanceof Error ? err.message : 'Could not start Ollama.',
+      }))
+    } finally {
+      setStarting(false)
+      setChecking(false)
+    }
+  }, [])
+
+  const startPull = useCallback(async () => {
+    setTestNote('')
+    setFillNote('')
+    try {
+      // Ensure Ollama is up before pull (user intent).
+      if (typeof window.dharaDesktop?.ollama?.ensure === 'function') {
+        try {
+          const s = await withTimeout(
+            Promise.resolve(window.dharaDesktop.ollama.ensure()),
+            OLLAMA_IPC_TIMEOUT_MS,
+            'Starting Ollama',
+          )
+          if (s) setStatus(s)
+        } catch {
+          /* pullStart will surface errors */
+        }
+      }
+      const ps = await window.dharaDesktop?.ollama?.pullStart?.()
+      if (ps) setPull(ps)
+      if (ps?.phase === 'success') void refreshStatus()
+    } catch (err) {
+      setPull({
+        phase: 'error',
+        percent: null,
+        status: 'error',
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }, [refreshStatus])
+
+  useEffect(() => {
+    void refreshStatus()
+    let cancelled = false
+    ;(async () => {
+      try {
+        const ps = await window.dharaDesktop?.ollama?.pullStatus?.()
+        if (!cancelled && ps) setPull(ps)
+      } catch {
+        /* ignore */
+      }
+    })()
+    const unsub = window.dharaDesktop?.ollama?.onPullProgress?.((payload) => {
+      setPull(payload)
+      if (payload?.phase === 'success') {
+        void refreshStatus()
+      }
+    })
+    return () => {
+      cancelled = true
+      if (typeof unsub === 'function') unsub()
+    }
+  }, [refreshStatus])
+
+  const pulling = pull?.phase === 'pulling'
+  const reachable = Boolean(status?.reachable)
+  const versionOk = status?.versionOk !== false
+  const modelPresent = Boolean(status?.modelPresent)
+  const diskOk = status?.diskOk !== false
+
+  const onDownload = async () => {
+    if (!confirmPull) {
+      setConfirmPull(true)
+      return
+    }
+    setConfirmPull(false)
+    setTestNote('')
+    setFillNote('')
+    try {
+      const terms = await window.dharaDesktop?.gemma?.termsStatus?.()
+      setTermsStatus(terms || null)
+      if (terms && !terms.accepted) {
+        pendingPullAfterAccept.current = true
+        setTermsDialogOpen(true)
+        return
+      }
+      await startPull()
+    } catch (err) {
+      setPull({
+        phase: 'error',
+        percent: null,
+        status: 'error',
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  const onCancelPull = async () => {
+    try {
+      const ps = await window.dharaDesktop?.ollama?.pullCancel?.()
+      if (ps) setPull(ps)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const onUseModel = () => {
+    applyLocalModel({
+      provider: 'self-hosted',
+      baseUrl: defaults.baseUrl || LOCAL_MODEL_FALLBACK.baseUrl,
+      model: modelId,
+      apiKeyPlaceholder: 'ollama',
+    })
+    setFillNote('Form filled. Click “Save key” above to persist.')
+  }
+
+  const onTest = async () => {
+    setTesting(true)
+    setTestNote('Loading the model into memory — this can take a minute on CPU.')
+    try {
+      const r = await withTimeout(
+        Promise.resolve(window.dharaDesktop?.ollama?.testConnection?.()),
+        90_000,
+        'Connection test',
+      )
+      if (!r) {
+        setTestNote('Could not run the connection test.')
+        return
+      }
+      if (r.ok) {
+        let msg = `Connection OK (${r.latencyMs} ms).`
+        if (r.ramWarning) msg += ` ${r.ramWarning}`
+        setTestNote(msg)
+      } else {
+        setTestNote(r.error || 'Connection test failed.')
+      }
+    } catch (err) {
+      setTestNote(err instanceof Error ? err.message : String(err))
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  const percent = typeof pull?.percent === 'number' ? pull.percent : null
+
+  return (
+    <div className="flex flex-col gap-[18px] rounded-2xl border border-line/90 bg-surface p-6">
+      <div className="flex flex-col gap-1">
+        <div className="text-[16px] font-semibold tracking-tight text-ink">
+          Run a local model (optional)
+        </div>
+        <div className="text-sm text-ink-soft">
+          Use Gemma 3 1B on your PC via Ollama. Dhara ships Ollama and starts it when you choose
+          Start below; the model (~800 MB) downloads on first use. Cloud keys are still recommended on
+          8 GB machines.
+        </div>
+      </div>
+
+      {checking && !status && !starting ? (
+        <div className="text-[13px] text-ink-soft">Checking local Ollama…</div>
+      ) : null}
+
+      {starting ? (
+        <div className="text-[13px] text-ink-soft">Starting local Ollama…</div>
+      ) : null}
+
+      {!checking && !starting && !reachable ? (
+        <div className="flex flex-col gap-3">
+          <div className="text-[13px] text-ink-soft">
+            {bundled
+              ? (status?.error
+                || 'Local Ollama is not running. Click Start when you want to use a local model.')
+              : `Ollama is not available at ${defaults.baseUrl?.replace(/\/v1$/, '') || 'http://127.0.0.1:11434'}. This build has no bundled runtime — install Ollama yourself, start it, then check again.`}
+          </div>
+          <div className="flex flex-wrap gap-3">
+            {!bundled ? (
+              <Button
+                variant="secondary"
+                onClick={() => { void window.dharaDesktop?.ollama?.openDownloadPage?.() }}
+              >
+                Open Ollama download page
+              </Button>
+            ) : null}
+            {bundled ? (
+              <Button onClick={() => { void startOllama() }} disabled={starting}>
+                Start local Ollama
+              </Button>
+            ) : null}
+            <Button variant="secondary" onClick={() => { void refreshStatus() }} disabled={starting}>
+              Check again
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {reachable && !versionOk ? (
+        <div className="flex flex-col gap-3">
+          <div className="text-[13px] text-coral">
+            {status?.versionWarning ||
+              'Please update Ollama to 0.6 or newer to use Gemma 3 1B.'}
+          </div>
+          <div className="flex flex-wrap gap-3">
+            {!bundled ? (
+              <Button
+                variant="secondary"
+                onClick={() => { void window.dharaDesktop?.ollama?.openDownloadPage?.() }}
+              >
+                Open Ollama download page
+              </Button>
+            ) : null}
+            <Button variant="secondary" onClick={() => { void refreshStatus() }}>
+              Check again
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {reachable && versionOk && status?.versionWarning ? (
+        <div className="text-[13px] text-ink-soft">{status.versionWarning}</div>
+      ) : null}
+
+      {reachable && versionOk && !modelPresent && !pulling && pull?.phase !== 'success' ? (
+        <div className="flex flex-col gap-3">
+          {!diskOk ? (
+            <div className="text-[13px] text-coral">
+              {status?.diskMessage || 'Not enough free disk space to download the model.'}
+            </div>
+          ) : null}
+          {confirmPull ? (
+            <div className="text-[13px] text-ink-soft">
+              This downloads about {defaults.approxSizeLabel || '~800 MB'}. Continue only if you have
+              enough disk space and a stable network.
+            </div>
+          ) : (
+            <div className="text-[13px] text-ink-soft">
+              Download <span className="font-medium text-ink">{modelId}</span> (
+              {defaults.approxSizeLabel || '~800 MB'}) to use a local CPU model.
+            </div>
+          )}
+          {pull?.phase === 'error' || pull?.phase === 'cancelled' ? (
+            <div className="text-[13px] text-coral">
+              {pull.error ||
+                'Download interrupted. It is safe to retry — Ollama will resume.'}
+            </div>
+          ) : null}
+          <div className="flex flex-wrap gap-3">
+            <Button
+              onClick={() => { void onDownload() }}
+              disabled={!diskOk}
+            >
+              {confirmPull ? `Download ${modelId}` : `Prepare ${modelId} download`}
+            </Button>
+            {confirmPull ? (
+              <Button variant="secondary" onClick={() => setConfirmPull(false)}>
+                Cancel
+              </Button>
+            ) : null}
+            <Button variant="secondary" onClick={() => { void refreshStatus() }}>
+              Refresh status
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {pulling ? (
+        <div className="flex flex-col gap-3">
+          <div className="text-[13px] text-ink-soft">
+            Downloading {modelId}… {pull?.status || ''}
+            {percent != null ? ` (${percent}%)` : ''}
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-line">
+            <div
+              className="h-full rounded-full bg-teal transition-all duration-300"
+              style={{
+                width: percent != null ? `${percent}%` : '30%',
+                opacity: percent != null ? 1 : 0.5,
+              }}
+            />
+          </div>
+          <Button variant="secondary" onClick={() => { void onCancelPull() }}>
+            Cancel download
+          </Button>
+        </div>
+      ) : null}
+
+      {reachable && versionOk && (modelPresent || pull?.phase === 'success') ? (
+        <div className="flex flex-col gap-3">
+          <div className="text-[13px] text-green">
+            {modelId} is available in Ollama.
+          </div>
+          <div className="flex flex-wrap gap-3">
+            <Button onClick={onUseModel}>Use this model in the form</Button>
+            <Button variant="secondary" disabled={testing} onClick={() => { void onTest() }}>
+              {testing ? 'Testing…' : 'Test connection'}
+            </Button>
+            <Button variant="secondary" onClick={() => { void refreshStatus() }}>
+              Refresh status
+            </Button>
+          </div>
+          {fillNote ? <div className="text-[13px] text-ink-soft">{fillNote}</div> : null}
+          {testNote ? <div className="text-[13px] text-ink-soft">{testNote}</div> : null}
+        </div>
+      ) : null}
+
+      <GemmaTermsDialog
+        open={termsDialogOpen}
+        status={termsStatus}
+        allowDecline
+        onAccepted={() => {
+          setTermsDialogOpen(false)
+          const shouldPull = pendingPullAfterAccept.current
+          pendingPullAfterAccept.current = false
+          if (shouldPull) void startPull()
+        }}
+        onDeclined={() => {
+          setTermsDialogOpen(false)
+          pendingPullAfterAccept.current = false
+          setPull({
+            phase: 'error',
+            percent: null,
+            status: 'error',
+            error: 'Gemma terms declined — local model download requires acceptance.',
+          })
+        }}
+      />
+    </div>
+  )
+}
 
 const SETTINGS_METADATA_FIELDS = [
   ...METADATA_COLUMNS.map((c) => ({
@@ -73,6 +600,8 @@ export default function Settings({
 }) {
   const [local, setLocal] = useState(settings)
   const [standards, setStandards] = useState([])
+  // Read-only bundled code lists (e.g. Delhi LGD) — pre-configured, not selectable or removable.
+  const [referenceStandards, setReferenceStandards] = useState([])
   const [standardsLoading, setStandardsLoading] = useState(false)
   const [standardsError, setStandardsError] = useState('')
   const [standardsBusy, setStandardsBusy] = useState(false)
@@ -102,7 +631,17 @@ export default function Settings({
   const setDatasetIdField = (key) => (e) => setDatasetIdConfig((prev) => ({ ...prev, [key]: e.target.value }))
 
   const setField = (key) => (e) => {
-    const next = { ...local, [key]: e.target.value }
+    const value = e.target.value
+    const next = { ...local, [key]: value }
+    // Switching away from self-hosted: drop Ollama endpoint fields so Save
+    // cannot re-persist a leftover localhost base_url with an OpenAI key.
+    if (key === 'provider' && value !== 'self-hosted') {
+      next.baseUrl = ''
+      next.model = ''
+      if (String(next.apiKey || '').trim().toLowerCase() === 'ollama') {
+        next.apiKey = ''
+      }
+    }
     setLocal(next)
     onSettingsChange(next)
   }
@@ -137,6 +676,7 @@ export default function Settings({
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.detail || 'Failed to load classification standards')
       setStandards(Array.isArray(data.standards) ? data.standards : [])
+      setReferenceStandards(Array.isArray(data.reference_standards) ? data.reference_standards : [])
     } catch (err) {
       setStandardsError(err.message || 'Failed to load classification standards')
     } finally {
@@ -145,7 +685,9 @@ export default function Settings({
   }, [])
 
   useEffect(() => {
-    if (activeTab === 'classification') loadStandards()
+    if (activeTab === 'classification') {
+      loadStandards()
+    }
   }, [activeTab, loadStandards])
 
   const saveDatasetIdConfig = () => {
@@ -238,7 +780,9 @@ export default function Settings({
         <div className="flex flex-col gap-1">
           <div className="text-[16px] font-semibold tracking-tight text-ink">LLM</div>
           <div className="text-sm text-ink-soft">
-            One API key powers metadata auto-fill, NCO matching suggestions, and other AI assists. Save it here before those steps.
+            One API key powers metadata auto-fill, NCO matching suggestions, and other AI assists.
+            A cloud provider key is recommended; optional local models are configured below on desktop.
+            Save the key here before AI-assisted steps.
           </div>
         </div>
         <div className="grid grid-cols-2 gap-4">
@@ -257,12 +801,43 @@ export default function Settings({
               type="password"
               value={local.apiKey}
               onChange={setField('apiKey')}
-              placeholder={llmCryptoError ? 'Re-enter API key' : 'API key'}
               autoComplete="off"
               spellCheck={false}
             />
           </div>
         </div>
+        {local.provider === 'self-hosted' ? (
+          <div className="grid grid-cols-2 gap-4">
+            <div className="flex flex-col gap-1.5">
+              <label className={fieldLabelClass}>Base URL</label>
+              <input
+                className={inputClass}
+                type="text"
+                value={local.baseUrl || ''}
+                onChange={setField('baseUrl')}
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <div className="text-[12px] text-ink-muted">
+                OpenAI-compatible endpoint. On Dhara Desktop with Ollama: http://127.0.0.1:11434/v1
+              </div>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label className={fieldLabelClass}>Model</label>
+              <input
+                className={inputClass}
+                type="text"
+                value={local.model || ''}
+                onChange={setField('model')}
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <div className="text-[12px] text-ink-muted">
+                Small CPU models (e.g. gemma3:1b) recommended on 8 GB RAM systems.
+              </div>
+            </div>
+          </div>
+        ) : null}
         <div className="flex items-center gap-3.5">
           <Button
             onClick={() => {
@@ -275,6 +850,20 @@ export default function Settings({
           <span className={statusClass === 'settings-key-status-ok' ? statusToneClass.ok : statusClass === 'settings-key-status-warn' ? statusToneClass.warn : statusToneClass.none}>{status}</span>
         </div>
       </div>
+
+      {typeof window !== 'undefined' && window.dharaDesktop?.isDesktop ? (
+        <LocalModelCard
+          applyLocalModel={({ provider, baseUrl, model, apiKeyPlaceholder }) => {
+            setLocal((prev) => ({
+              ...prev,
+              provider,
+              baseUrl,
+              model,
+              apiKey: (prev.apiKey || '').trim() ? prev.apiKey : apiKeyPlaceholder,
+            }))
+          }}
+        />
+      ) : null}
 
       <div className="flex flex-col gap-[18px] rounded-2xl border border-line/90 bg-surface p-6">
         <div className="flex gap-2" role="tablist" aria-label="Configuration sections">
@@ -335,17 +924,16 @@ export default function Settings({
               </div>
             </div>
             <div className="rounded-lg border border-line bg-[#FFFCF6] px-3 py-2.5 text-[12.5px] text-ink-soft">
-              Example table ID:{' '}
+              Example catalogue ID:{' '}
               <span className="font-mono text-[12px] font-semibold text-ink">
                 {[
                   datasetIdConfig.prefix,
                   statisticsShortForm(datasetIdConfig.statistics),
-                  '1',
-                  'P79',
+                  '00042',
                 ].join(datasetIdConfig.separator || '_')}
               </span>
               <span className="mt-1 block text-[11.5px]">
-                Prefix + statistics short form + source stem + page. A <span className="font-mono">T#</span> suffix is added only when several tables share the same file and page.
+                Prefix + statistics short form + a zero-padded sequence (e.g. 00042). Assigned when tables are extracted, shown in Preview, and kept at publish. Numbers are never reused.
               </span>
             </div>
             <div className="flex items-center gap-3.5">
@@ -372,7 +960,7 @@ export default function Settings({
                   const selected = metadataStandard === opt.value
                   const blurb = opt.value === 'sdg'
                     ? 'UN SDG indicator fields for goals, targets, and custodians.'
-                    : 'National metadata sheet fields for catalogue publication.'
+                    : 'Configure metadata fields for catalogue publication.'
                   return (
                     <button
                       key={opt.value}
@@ -524,8 +1112,8 @@ export default function Settings({
         {activeTab === 'classification' && (
           <>
             <div className="-mt-2.5 text-sm text-ink-soft">
-              You can also upload more CSVs — select which standard Classify
-              should use for suggestions.
+              NCO 2015 and LGD codes are pre-configured from the backend. You can upload more
+              CSVs and select which standard Classify should use for suggestions.
             </div>
 
             <div className="flex flex-col overflow-hidden rounded-lg border border-line bg-white">
@@ -581,6 +1169,24 @@ export default function Settings({
                   </div>
                 )
               })}
+
+              {referenceStandards.map((s) => (
+                <div
+                  key={s.id}
+                  className="flex items-start gap-3 border-b border-line bg-white px-4 py-3.5 last:border-b-0"
+                >
+                  <span
+                    className="mt-0.5 flex h-5 w-5 flex-none items-center justify-center rounded-full border border-transparent bg-green text-white"
+                    aria-hidden
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={2.25} />
+                  </span>
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <div className="text-[15px] font-semibold text-ink">{s.name}</div>
+                    <div className="text-[13px] text-ink-soft">Selected for classification.</div>
+                  </div>
+                </div>
+              ))}
 
               {pendingFile && (
                 <div className="flex cursor-default select-text items-start gap-3 border-b border-line bg-[#fffaf1] px-4 py-3.5 last:border-b-0">
@@ -665,6 +1271,13 @@ export default function Settings({
         )}
         </div>
       </div>
+
+      {typeof window !== 'undefined' && window.dharaDesktop?.isDesktop ? (
+        <>
+          <LicensesCard />
+          <DesktopSupportCard fieldLabelClass={fieldLabelClass} />
+        </>
+      ) : null}
 
       <div className="flex flex-col gap-[18px] rounded-2xl border border-line/90 bg-surface p-6">
         <div className="text-[16px] font-semibold tracking-tight text-ink">User information</div>

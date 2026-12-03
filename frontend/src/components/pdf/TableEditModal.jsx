@@ -15,8 +15,12 @@ import {
   findMergeCovering,
   flashCovers,
   listExistingHeaderGroups,
-  resolveEditorBodySpans,
+  resolveDisplayBodySpans,
+  spanDisplayValue,
+  spanValueCol,
   selectionRect,
+  tableSourceType,
+  tableSupportsPdfReference,
 } from '../../lib/pdfReviewHelpers'
 import { AutoGrowTextarea, EditorToolBtn, ExtractedDataCell } from './ExtractedTableGrid'
 import { EditorZoomControls, PdfTableSnapshot } from './PdfReferenceViewer'
@@ -75,8 +79,9 @@ export function TableEditModal({
   const [sel, setSel] = useState(null)
   const [hdrSel, setHdrSel] = useState(null) // { start, end, levelIdx }
   const [dropHint, setDropHint] = useState(null) // { index, mode }
+  const canComparePdf = Boolean(jobId) && tableSupportsPdfReference(table)
   const [comparePdf, setComparePdf] = useState(false)
-  const [showCompareTip, setShowCompareTip] = useState(variant === 'page' && Boolean(jobId))
+  const [showCompareTip, setShowCompareTip] = useState(variant === 'page' && canComparePdf)
   const [interactionMode, setInteractionMode] = useState('edit') // 'edit' | 'view'
   const canEdit = interactionMode === 'edit'
   const [splitPct, setSplitPct] = useState(42)
@@ -90,7 +95,9 @@ export function TableEditModal({
   const dndRef = useRef(null)
   const headerMeta = buildEditorHeaderRows(columns)
   const existingGroups = listExistingHeaderGroups(columns)
-  const bodySpans = resolveEditorBodySpans(rows, columns, cellMerges, mergesExplicit)
+  const bodySpans = resolveDisplayBodySpans(
+    rows, columns, cellMerges, mergesExplicit, null, tableSourceType(table),
+  )
   const rect = selectionRect(sel)
 
   useEffect(() => {
@@ -496,7 +503,7 @@ export function TableEditModal({
             </div>
           </div>
           <div className="flex items-center gap-1.5">
-            {jobId ? (
+            {canComparePdf ? (
             <div className="relative">
           <button
             type="button"
@@ -663,7 +670,7 @@ export function TableEditModal({
             </>
           ) : null}
           <span className="ml-auto hidden max-w-[280px] truncate text-[11px] text-ink-soft sm:inline" title={selectionLabel}>
-            {!canEdit ? 'View mode · Compare and zoom still work' : selectionLabel}
+            {!canEdit ? (canComparePdf ? 'View mode · Compare and zoom still work' : 'View mode · Zoom still works') : selectionLabel}
           </span>
         </div>
 
@@ -672,7 +679,7 @@ export function TableEditModal({
           ref={workspaceRef}
           className={`flex min-h-0 flex-1 ${comparePdf ? 'flex-col lg:flex-row' : 'flex-col'}`}
         >
-          {comparePdf ? (
+          {canComparePdf && comparePdf ? (
             <>
               <div
                 className="flex min-h-0 min-w-0 flex-col border-line bg-[#FFFCF6] max-lg:border-b"
@@ -735,7 +742,7 @@ export function TableEditModal({
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             <div className="flex flex-shrink-0 items-center justify-between gap-2 border-b border-line bg-white px-3 py-1.5">
               <div className="text-[11px] font-bold uppercase tracking-wide text-ink-soft">
-                {comparePdf ? 'Extracted table (editable)' : 'Worksheet'}
+                {canComparePdf && comparePdf ? 'Extracted table (editable)' : 'Worksheet'}
               </div>
               <div className="flex items-center gap-2">
                 <EditorZoomControls zoom={tableZoom} onChange={setTableZoom} label="Table zoom" />
@@ -826,7 +833,7 @@ export function TableEditModal({
                                 <AutoGrowTextarea
                                   readOnly={!canEdit}
                                   className="w-full min-w-0 border-0 bg-transparent px-0.5 py-0.5 text-[11px] font-semibold leading-snug text-ink outline-none [overflow-wrap:anywhere] break-words whitespace-pre-wrap focus:bg-white focus:ring-1 focus:ring-teal"
-                                  value={columns[seg.start]?.name || ''}
+                                  value={seg.label || columns[seg.start]?.name || ''}
                                   placeholder="Column"
                                   onChange={(next) => onRenameColumn(seg.start, next)}
                                 />
@@ -933,17 +940,20 @@ export function TableEditModal({
                           rowSpan={span.rowSpan > 1 ? span.rowSpan : undefined}
                           colSpan={span.colSpan > 1 ? span.colSpan : undefined}
                             onClick={(e) => selectCell(r, c, e.shiftKey)}
-                            className={`max-w-0 cursor-cell border px-0 py-0 align-top break-words [overflow-wrap:anywhere] ${
+                            className={`max-w-0 cursor-cell border px-0 py-0 break-words [overflow-wrap:anywhere] ${
+                              merged ? 'align-middle text-center' : 'align-top'
+                            } ${
                               selected ? cellSelectedClass : 'border-[#d8e0de]'
-                            } ${merged ? '' : ''} ${colFlashClass(c)} ${cellFlashClass(r, c)}`}
-                        >
+                            } ${colFlashClass(c)} ${cellFlashClass(r, c)}`}
+                          >
                           <ExtractedDataCell
-                            value={row[c] ?? null}
-                              sourceValue={sourceRows?.[r]?.[c]}
-                            col={columns[c]}
+                            value={spanDisplayValue(rows, r, c, span)}
+                              sourceValue={sourceRows?.[r]?.[spanValueCol(rows, r, c, span)]}
+                            col={columns[spanValueCol(rows, r, c, span)] || columns[c]}
                               locked={!canEdit}
                             fitWidth
-                            onChange={(next) => onChangeCell(r, c, next)}
+                            center={merged}
+                            onChange={(next) => onChangeCell(r, spanValueCol(rows, r, c, span), next)}
                           />
                         </td>
                       )

@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect } from 'react'
-import { isOccupationColumn, rowMapped } from '../../../lib/classifyColumns'
+import { columnOffersLgdSuggest, isOccupationColumn, rowMapped } from '../../../lib/classifyColumns'
 
 const primaryBtn =
   'inline-flex h-9 items-center justify-center rounded-md bg-teal px-4 text-[13px] font-semibold text-white transition-colors hover:enabled:bg-teal-dark disabled:cursor-default disabled:bg-[#ece4d6] disabled:text-[#a49c8e]'
@@ -9,6 +9,14 @@ const ghostBtn =
   'inline-flex h-9 items-center justify-center rounded-md border border-line bg-white px-3.5 text-[13px] font-semibold text-ink-soft transition-colors hover:border-teal/35 hover:text-teal disabled:cursor-default disabled:opacity-50'
 const fieldClass =
   'box-border h-9 w-full min-w-0 border-0 bg-transparent px-3 font-sans text-[13px] text-ink placeholder:text-[#c2b8a6] focus:bg-white focus:outline focus:outline-2 focus:-outline-offset-2 focus:outline-teal'
+
+function clubSkippedByClassify(club, skippedSet) {
+  if (!skippedSet || skippedSet.size === 0 || !club) return false
+  if (skippedSet.has(club.sourceName) || skippedSet.has(club.name)) return true
+  const members = club.members || []
+  if (!members.length) return false
+  return members.every((m) => skippedSet.has(m.name) || skippedSet.has(m.sourceName))
+}
 
 /**
  * One list row per clubbed column family. Verify once applies codes to every
@@ -27,40 +35,55 @@ export default function HarmonisePanel({
   aliasVerified,
   harmDirty,
   ncoMatchesByCol,
+  lgdMatchesByCol = {},
+  skippedNames,
   onVerifyAndSave,
   onSaveChanges,
   onFieldChange,
 }) {
+  const skippedColSet = skippedNames instanceof Set ? skippedNames : new Set(skippedNames || [])
   const columnMapped = (name) => {
+    if (skippedColSet.has(name)) return true
     const rows = columnCodes[name] || []
     return rows.length > 0 && rows.every(rowMapped)
   }
+  const matchNeedsReview = (m) => (
+    m && (m.needs_manual_review || m.auto_fill === false || m.confidence !== 'high')
+  )
   const columnNeedsNcoReview = (sourceName) => {
     const matches = ncoMatchesByCol[sourceName]
     if (!matches) return false
-    return Object.values(matches).some((m) => m && (m.needs_manual_review || m.auto_fill === false || m.confidence !== 'high'))
+    return Object.values(matches).some(matchNeedsReview)
   }
-  const ncoReviewCount = (sourceName) => {
-    const matches = ncoMatchesByCol[sourceName] || {}
+  const columnNeedsLgdReview = (sourceName) => {
+    const matches = lgdMatchesByCol[sourceName]
+    if (!matches) return false
+    return Object.values(matches).some(matchNeedsReview)
+  }
+  const codeReviewCount = (sourceName, matchesByCol) => {
+    const matches = matchesByCol[sourceName] || {}
     const rows = columnCodes[sourceName] || []
-    return rows.filter((row) => {
-      const m = matches[row.value]
-      return m && (m.needs_manual_review || m.auto_fill === false || m.confidence !== 'high')
-    }).length
+    return rows.filter((row) => matchNeedsReview(matches[row.value])).length
   }
   const rowsFor = (club) => harmRows[club.id] || columnCodes[club.sourceName] || []
   const clubMeta = (club) => {
     const rows = rowsFor(club)
-    const skipped = ruleState[club.id] === 'skip'
+    const classifySkipped = clubSkippedByClassify(club, skippedColSet)
+    const skipped = ruleState[club.id] === 'skip' || classifySkipped
     const verified = Boolean(aliasVerified[club.id])
     const mappedCount = rows.filter(rowMapped).length
     const fullyMapped = rows.length > 0 && mappedCount === rows.length
     const occ = isOccupationColumn(club.sourceName) || isOccupationColumn(club.name)
+    const geo = !occ && !classifySkipped && (
+      columnOffersLgdSuggest(club.sourceName, rows)
+      || columnOffersLgdSuggest(club.name, rows)
+    )
     const ncoOpen = occ && columnNeedsNcoReview(club.sourceName) && !verified
+    const lgdOpen = geo && columnNeedsLgdReview(club.sourceName) && !verified
     const pendingVerify = !verified && !skipped
     const done = skipped || (verified && fullyMapped)
     const ready = done && !pendingVerify
-    const status = skipped ? 'Skipped' : pendingVerify || ncoOpen || !done ? 'Needs review' : 'Ready'
+    const status = skipped ? 'Skipped' : pendingVerify || ncoOpen || lgdOpen || !done ? 'Needs review' : 'Ready'
     return {
       rows,
       skipped,
@@ -69,7 +92,10 @@ export default function HarmonisePanel({
       fullyMapped,
       occ,
       ncoOpen,
-      reviewCount: ncoOpen ? ncoReviewCount(club.sourceName) : 0,
+      lgdOpen,
+      reviewCount: ncoOpen
+        ? codeReviewCount(club.sourceName, ncoMatchesByCol)
+        : (lgdOpen ? codeReviewCount(club.sourceName, lgdMatchesByCol) : 0),
       pendingVerify,
       done,
       ready,
@@ -122,12 +148,16 @@ export default function HarmonisePanel({
         <div className="min-w-0 flex-1">
           <h2 className="m-0 text-[15px] font-semibold tracking-tight text-ink">Harmonisation</h2>
           <p className="m-0 mt-1 text-[12.5px] leading-snug text-ink-soft">
-            {mappedLists}/{classifiedColumns.length} columns mapped
-            {harmoniseClubs.length > 0 && pendingCount > 0
-              ? ` · ${pendingCount} left to review`
-              : harmoniseClubs.length > 0
-                ? ' · all clubs reviewed'
-                : ''}
+            {harmoniseClubs.length === 0
+              ? 'Nothing to harmonise'
+              : (
+                <>
+                  {mappedLists}/{classifiedColumns.length} columns mapped
+                  {pendingCount > 0
+                    ? ` · ${pendingCount} left to review`
+                    : ' · all clubs reviewed'}
+                </>
+              )}
           </p>
         </div>
         {verifiableClubs.length > 0 && (
@@ -139,7 +169,7 @@ export default function HarmonisePanel({
 
       {harmoniseClubs.length === 0 && (
         <div className="px-6 py-10 text-center text-[13px] text-ink-soft">
-          Nothing left to harmonise — all classification columns are covered above.
+          No values to harmonise — all classification columns are covered above.
         </div>
       )}
 
@@ -161,7 +191,7 @@ export default function HarmonisePanel({
                   aria-current={selected ? 'true' : undefined}
                   className={`flex w-full items-start gap-3 rounded-lg px-3 py-3 text-left transition-colors duration-dhara ease-dhara ${
                     selected
-                      ? 'bg-sage/70 shadow-[inset_0_0_0_1px_rgba(23,107,107,0.28)]'
+                      ? 'bg-sage/70 shadow-[inset_0_0_0_1px_rgba(18,64,62,0.28)]'
                       : 'hover:bg-sage/50'
                   }`}
                   onClick={() => onSelectEntry(club.id)}
@@ -246,10 +276,10 @@ export default function HarmonisePanel({
                       <tr className="bg-[#F4EFE3] text-[11px] uppercase tracking-[0.04em] text-[#8E9398]">
                         <th className="w-11 border-b border-[#d7cdb9] px-3 py-2.5 text-center font-semibold">#</th>
                         <th
-                          className="w-[34%] border-b border-[#d7cdb9] border-l border-[#e8e0d0] px-3 py-2.5 font-semibold"
+                          className="w-[34%] border-b border-[#d7cdb9] border-l border-[#e8e0d0] px-3 py-2.5 font-semibold normal-case tracking-normal"
                           title="From the data — not editable"
                         >
-                          Value
+                          {active.name}
                         </th>
                         <th className="w-[18%] border-b border-[#d7cdb9] border-l border-[#e8e0d0] px-3 py-2.5 font-semibold">
                           Code
@@ -263,8 +293,12 @@ export default function HarmonisePanel({
                       {activeMeta.rows.map((row, i) => {
                         const m = activeMeta.occ
                           ? (ncoMatchesByCol[active.sourceName] || {})[row.value]
-                          : null
-                        const rowReview = Boolean(m?.needs_manual_review) && !activeMeta.verified
+                          : (activeMeta.lgdOpen || columnOffersLgdSuggest(active.sourceName, activeMeta.rows)
+                            ? (lgdMatchesByCol[active.sourceName] || {})[row.value]
+                            : null)
+                        const rowReview = Boolean(
+                          m && (m.needs_manual_review || m.auto_fill === false || m.confidence !== 'high'),
+                        ) && !activeMeta.verified
                         const cellBorder = 'border-b border-[#ebe4d6]'
                         return (
                           <tr className="bg-white" key={row.value || i}>
@@ -280,8 +314,11 @@ export default function HarmonisePanel({
                               </div>
                               {m && (
                                 <div className="mt-0.5 truncate text-[11px] text-[#a49c8e]">
-                                  {m.level}
-                                  {rowReview ? ' · needs review' : ''}
+                                  {m.status === 'not_an_occupation'
+                                    ? 'not an occupation'
+                                    : (m.level || m.entity_type || m.kind || '')}
+                                  {rowReview && m.status !== 'not_an_occupation' ? ' · needs review' : ''}
+                                  {m.ambiguous || (m.candidates?.length > 1) ? ' · both valid' : ''}
                                   {m.codes?.length > 1 ? ' · both valid' : ''}
                                 </div>
                               )}

@@ -1,8 +1,6 @@
 // Pure (no-React) helpers for Classify.jsx: collapsing/aliasing classification
-// columns across metadata groups, code-row shape helpers, and the initial
-// catalogue-placement taxonomy. Extracted verbatim from Classify.jsx so the
-// component file holds only UI/state — no logic here changed.
-import { STATISTICS_OPTIONS, getDatasetIdConfig } from './settingsConfig'
+// columns across metadata groups and code-row shape helpers. Extracted from
+// Classify.jsx so the component file holds only UI/state.
 
 // The classified columns (name/concept/note + code list) come from the real
 // metadata-excel classification sheets, fetched by Classify.jsx — see
@@ -11,21 +9,89 @@ import { STATISTICS_OPTIONS, getDatasetIdConfig } from './settingsConfig'
 // definition are editable (a steward may want to rename/annotate them);
 // value is what was actually found in the source data, so it stays fixed.
 
-export function delhiProductForTheme(theme) {
-  return `Delhi ${theme}`
-}
+const OCCUPATION_ID_TOKENS = new Set(['id', 'code', 'number', 'no', 'num', 'key'])
 
-export function initialTaxonomy() {
-  const theme = getDatasetIdConfig().statistics || STATISTICS_OPTIONS[0]
-  return {
-    sector: 'Demography',
-    theme,
-    product: delhiProductForTheme(theme),
-  }
-}
-
+/** Occupation and job columns are classified with NCO, not as a generic code list. */
 export function isOccupationColumn(name) {
-  return /occupat/i.test(name || '')
+  const raw = String(name || '')
+  if (/occupat/i.test(raw)) return true
+  const tokens = raw.toLowerCase().split(/[^a-z]+/).filter(Boolean)
+  if (!tokens.includes('job') && !tokens.includes('jobs')) return false
+  return !tokens.some((token) => OCCUPATION_ID_TOKENS.has(token))
+}
+
+const LGD_ID_TOKENS = new Set(['id', 'code', 'number', 'no', 'num', 'key'])
+const LGD_NAME_RE = /(?:^|_)(?:state|district|sub[_\s-]?districts?|tehsils?|taluks?|blocks?|villages?|wards?|local[_\s-]?bod(?:y|ies)|municipalit(?:y|ies)|corporations?|cantonments?|panchayats?|lgd)(?:_|$)/i
+
+/** Geography / admin columns are classified with LGD (explorer Directory.search). */
+export function isLgdColumn(name) {
+  const raw = String(name || '').trim()
+  if (!raw) return false
+  if (isOccupationColumn(raw)) return false
+  if (/lgd/i.test(raw)) return true
+  if (!LGD_NAME_RE.test(raw) && !LGD_NAME_RE.test(raw.replace(/\s+/g, '_'))) return false
+  const tokens = raw.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
+  // Bare id/code columns are not value lists to match against names.
+  if (tokens.length <= 2 && tokens.some((token) => LGD_ID_TOKENS.has(token))) {
+    const geo = tokens.some((t) =>
+      /^(state|district|subdistrict|tehsil|taluk|block|village|ward|municipality|corporation|cantonment|panchayat|lgd)$/.test(t)
+      || t === 'local' || t === 'body' || t === 'bodies',
+    )
+    if (geo && tokens.some((token) => LGD_ID_TOKENS.has(token))) return false
+  }
+  return true
+}
+
+/** Compact form for alias / keyword checks (M.C.D. → mcd). */
+function compactLgdToken(text) {
+  return String(text || '').toLowerCase().replace(/[^a-z0-9]+/g, '')
+}
+
+const LGD_VALUE_PHRASE_RE = /\b(?:local\s*bod(?:y|ies)|municipal(?:ity|ities)?|corporations?|councils?|panchayats?|cantonments?|wards?|districts?|tehsils?|taluks?|villages?|sub[-\s]?districts?)\b/i
+
+const LGD_VALUE_COMPACT_ABBREVS = new Set([
+  'mcd', 'ndmc', 'edmc', 'sdmc', 'dmc', 'ncmc', 'mcg', 'ulb',
+])
+
+/**
+ * True when code-list values look like local bodies / admin geography
+ * (e.g. Table10.4 Agency: M.C.D., N.D.M.C, New Delhi Municipal Council).
+ * Does not treat every "Agency" header as LGD by name alone.
+ */
+export function valuesLookLikeLgd(codes) {
+  const distinct = []
+  const seen = new Set()
+  for (const row of codes || []) {
+    const v = String(row?.value ?? '').trim()
+    if (!v) continue
+    const key = v.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    distinct.push(v)
+  }
+  if (!distinct.length) return false
+
+  let hits = 0
+  for (const value of distinct) {
+    if (LGD_VALUE_PHRASE_RE.test(value)) {
+      hits += 1
+      continue
+    }
+    const compact = compactLgdToken(value)
+    if (compact && LGD_VALUE_COMPACT_ABBREVS.has(compact)) {
+      hits += 1
+    }
+  }
+
+  if (hits >= 2) return true
+  if (distinct.length >= 3 && hits / distinct.length >= 0.4) return true
+  return false
+}
+
+/** Show Suggest LGD when the header is geo-named or the values look like LGD entities. */
+export function columnOffersLgdSuggest(name, codes) {
+  if (isOccupationColumn(name)) return false
+  return isLgdColumn(name) || valuesLookLikeLgd(codes)
 }
 
 export function rowMapped(row) {
@@ -66,10 +132,16 @@ export function codesFingerprint(codes) {
 const NEAR_DUP_JACCARD = 0.85
 const NEAR_DUP_CONTAINMENT = 0.9
 
-/** Serial / TOC / page columns must never appear as Classify chips. */
-const NON_CLASSIFICATION_NAME_RE = /(?:^|_)(?:sl_?no|s\.?no|sr_?no|serial(?:_?no(?:umber)?)?|row_?no|index|#)(?:_|$)|contents?|page(?:_?no(?:umber)?)?|chapter|particulars|remarks?|notes?|^description$|list_of_tables|table_of_contents|^title$/i
+/** Serial / TOC / page / identifier columns must never appear as Classify chips. */
+const NON_CLASSIFICATION_NAME_RE = /(?:^|_)(?:sl_?no|s\.?no|sr_?no|serial(?:_?no(?:umber)?)?|row_?no|index|#|record_?id|row_?id)(?:_|$)|contents?|page(?:_?no(?:umber)?)?|chapter|particulars|remarks?|notes?|^description$|list_of_tables|table_of_contents|^title$|\b(?:record\s*id|row\s*id|uuid|guid)\b|^id$/i
 /** PDF placeholder headers (Col_1) and bare numeric / year leaf names. */
 const PLACEHOLDER_OR_NUMERIC_COL_RE = /^(?:col|column)[_\s-]?\d+$|^unnamed(?:[:\s._-]*\d+)?$|^\d+(?:[.,]\d+)?$|^\d{4}\s*[-–/]\s*\d{2,4}$|^\(\d+\)$/i
+
+const IDENTIFIER_COMPACT_NAMES = new Set([
+  'recordid', 'rowid', 'uuid', 'guid', 'pk', 'id',
+  'slno', 'sno', 'srno', 'serialno', 'serialnumber', 'rowno', 'index',
+  'page', 'pages', 'pageno', 'contents', 'content', 'chapter', 'title',
+])
 
 export function isNonClassificationColumn(name) {
   const raw = String(name || '').trim()
@@ -79,7 +151,9 @@ export function isNonClassificationColumn(name) {
   if (!normalized) return true
   if (NON_CLASSIFICATION_NAME_RE.test(normalized)) return true
   const compact = normalized.replace(/[_\-./]+/g, '')
-  return ['slno', 'sno', 'srno', 'serialno', 'serialnumber', 'rowno', 'index', 'page', 'pages', 'pageno', 'contents', 'content', 'chapter', 'title'].includes(compact)
+  if (IDENTIFIER_COMPACT_NAMES.has(compact)) return true
+  if (compact.endsWith('recordid') || compact.endsWith('rowid')) return true
+  return false
 }
 
 function valueSet(codes) {

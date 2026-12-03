@@ -2,9 +2,10 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { STATUS_TRANSITIONS } from '../../lib/consoleStatusTransitions'
+import { STATUS_TRANSITIONS, groupingToMetadataTransition } from '../../lib/consoleStatusTransitions'
+import { fetchMineKydsFilled } from '../../lib/kydsFilled'
 import { withAuthHeaders } from '../../lib/auth'
-import { withLlmKeyHeaders } from '../../lib/llmKey'
+import { getLlmProvider, withLlmKeyHeaders } from '../../lib/llmKey'
 import { getMetadataStandard } from '../../lib/settingsConfig'
 import { stageIndexForStep } from './ConsoleStages'
 import {
@@ -18,7 +19,16 @@ import { loadPersistedConsoleState, CONSOLE_STORAGE_KEY } from '../../lib/consol
 import { subscribeConsoleTableEdits } from '../../lib/consoleTableEdit'
 import { stepInfoFor } from './ConsoleUploadChoice'
 import { withinStageBack } from './ConsoleStages'
-import { isDatasetFile, uploadDatasetBatch, useSinglePdfUpload } from '../../lib/datasetUpload'
+import {
+  appendDatasetBatch,
+  isDatasetFile,
+  uploadDatasetBatch,
+  useSinglePdfUpload,
+} from '../../lib/datasetUpload'
+import {
+  clearAppendFilesMode,
+  getAppendFilesMode,
+} from '../../lib/consoleSession'
 
 export function useConsolePipeline() {
   const persisted = loadPersistedConsoleState()
@@ -34,6 +44,11 @@ export function useConsolePipeline() {
   const [pendingDatasetFiles, setPendingDatasetFiles] = useState([])
   const [pdfUploading, setPdfUploading] = useState(false)
   const [pdfError, setPdfError] = useState('')
+  const [appendFilesMode, setAppendFilesMode] = useState(() => getAppendFilesMode())
+  /** Shown on Files when returning without wiping (may be empty). */
+  const [retainedDatasetNames, setRetainedDatasetNames] = useState(
+    () => getAppendFilesMode()?.existingFilenames || [],
+  )
   // Full-page status between stages (same look as PDF processing).
   // { key, title, subtitle, steps, work?, after, msPerStep? }
   const [statusPage, setStatusPage] = useState(null)
@@ -203,6 +218,7 @@ export function useConsolePipeline() {
           withAuthHeaders,
           withLlmKeyHeaders,
           getMetadataStandard,
+          isSelfHosted: String(getLlmProvider() || '').toLowerCase() === 'self-hosted',
         })
         setMatchResult(filled.matchResult)
         if (filled.toast) setGroupingToast(filled.toast)
@@ -218,8 +234,9 @@ export function useConsolePipeline() {
       }
     }
 
+    const hasKyds = await fetchMineKydsFilled()
     setStatusPage({
-      ...STATUS_TRANSITIONS.groupingToMetadata,
+      ...groupingToMetadataTransition(hasKyds),
       key: 'groupingToMetadata',
       work: fillWork,
       after: () => {
@@ -410,7 +427,14 @@ export function useConsolePipeline() {
     setPendingDatasetFiles((prev) => {
       const next = [...prev]
       datasets.forEach((file) => {
-        const exists = next.some((f) => f.name === file.name && f.size === file.size)
+        // Include lastModified — Electron often reports size 0, so name+size alone
+        // collapses every pick of the same name into one entry.
+        const exists = next.some(
+          (f) =>
+            f.name === file.name &&
+            f.size === file.size &&
+            (f.lastModified || 0) === (file.lastModified || 0),
+        )
         if (!exists) next.push(file)
       })
       return next
@@ -440,8 +464,10 @@ export function useConsolePipeline() {
     setPdfError('')
     setPdfUploading(true)
     try {
+      const { materializeFile } = await import('../../lib/datasetUpload')
+      const ready = await materializeFile(file)
       const fd = new FormData()
-      fd.append('file', file)
+      fd.append('file', ready)
       fd.append(
         'dataset_id_config',
         JSON.stringify(
@@ -454,7 +480,7 @@ export function useConsolePipeline() {
         throw new Error(err.detail || 'Upload failed')
       }
       const { job_id } = await res.json()
-      router.push(`/console/processing/${job_id}`)
+      router.push(`/console/processing?jobId=${encodeURIComponent(job_id)}`)
     } catch (e) {
       setPdfError(e.message)
       setPdfUploading(false)
@@ -467,13 +493,34 @@ export function useConsolePipeline() {
     setPdfError('')
     setPdfUploading(true)
     try {
+      const append = appendFilesMode || getAppendFilesMode()
+      if (append?.jobId) {
+        try {
+          const data = await appendDatasetBatch(append.jobId, files)
+          const jobId = data.job_id || data.batch_id || append.jobId
+          clearAppendFilesMode()
+          setAppendFilesMode(null)
+          setPendingDatasetFiles([])
+          router.push(`/console/processing?jobId=${encodeURIComponent(jobId)}`)
+          return
+        } catch (appendErr) {
+          const msg = String(appendErr?.message || '')
+          // Stale append target (cancelled / failed / gone) → fresh upload.
+          const stale =
+            /cancelled|failed|not found|no extracted tables/i.test(msg)
+          if (!stale) throw appendErr
+          clearAppendFilesMode()
+          setAppendFilesMode(null)
+          setRetainedDatasetNames([])
+        }
+      }
       if (useSinglePdfUpload(files)) {
         await handlePdfFile(files[0])
         return
       }
       const data = await uploadDatasetBatch(files)
       const jobId = data.job_id || data.batch_id
-      router.push(`/console/processing/${jobId}`)
+      router.push(`/console/processing?jobId=${encodeURIComponent(jobId)}`)
     } catch (e) {
       setPdfError(e.message || 'Upload failed')
       setPdfUploading(false)
@@ -481,9 +528,39 @@ export function useConsolePipeline() {
   }
 
   // A substep can only be jumped to once the user has actually reached it
-  // before.
+  // before. Navigating to Files from later steps is gated by the caller
+  // (choice dialog) so we only set the step here.
   const goToStep = (targetStep) => {
     if (targetStep <= maxStepReached) setStep(targetStep)
+  }
+
+  const enterLocalAppendMode = (opts) => {
+    const names = opts.existingFilenames || []
+    setRetainedDatasetNames(names)
+    if (opts.jobId) {
+      const next = {
+        jobId: opts.jobId,
+        existingFilenames: names,
+        returnPath: opts.returnPath || null,
+      }
+      try {
+        sessionStorage.setItem('dhara_console_append_files_v1', JSON.stringify(next))
+      } catch {
+        // best-effort
+      }
+      setAppendFilesMode(next)
+    } else {
+      clearAppendFilesMode()
+      setAppendFilesMode(null)
+    }
+    setPendingDatasetFiles([])
+    setStep(1)
+  }
+
+  const cancelAppendFilesMode = () => {
+    clearAppendFilesMode()
+    setAppendFilesMode(null)
+    setRetainedDatasetNames([])
   }
 
   // ── step 2: preview ──
@@ -572,6 +649,10 @@ export function useConsolePipeline() {
     STATUS_TRANSITIONS,
     addPendingDatasetFiles,
     addStep1MetadataFiles,
+    appendFilesMode,
+    retainedDatasetNames,
+    cancelAppendFilesMode,
+    enterLocalAppendMode,
     applyReconcile,
     autoMatchResultRef,
     back,

@@ -35,6 +35,18 @@ export const STAGE_DEFS = [
   },
 ]
 
+/** Page-title crumbs for Dataset Inventory (steps 1–2). */
+export const INVENTORY_CRUMBS = [
+  { id: 'files', label: 'Files', step: 1 },
+  { id: 'preview', label: 'Preview', step: 2 },
+]
+
+/** Page-title crumbs for Metadata Workspace (steps 3–4). */
+export const METADATA_CRUMBS = [
+  { id: 'grouping', label: 'Grouping', step: 3 },
+  { id: 'metadata', label: 'Metadata', step: 4 },
+]
+
 export function stageIndexForStep(step) {
   if (step <= 2) return 0
   if (step <= 4) return 1
@@ -201,7 +213,16 @@ export function ConsoleStagesShell({ step, maxStepReached, onGoToStep, isStepRea
         isStepReachable={isStepReachable}
       />
       {/* Same content column as Excel Console.jsx — header + panels stay unchanged inside children. */}
-      <div key={step === 5 || step === 6 ? 'classify-harmonise' : step} className="dhara-page-enter flex min-w-0 flex-1 flex-col gap-[18px]">
+      <div
+        key={
+          step === 5 || step === 6
+            ? 'classify-harmonise'
+            : step === 3 || step === 4
+              ? 'metadata-workspace'
+              : step
+        }
+        className="dhara-page-enter flex min-w-0 flex-1 flex-col gap-[18px]"
+      >
         {children}
       </div>
     </div>

@@ -37,15 +37,17 @@ The catalogued data is made accessible through API and MCP endpoints.
 dhara-poc/
 ├── docs/                        Architecture, pipeline stages, deployment
 ├── Makefile                     make up / down / logs / psql / prod …
-├── docker-compose.yml           postgres + backend + frontend (dev); app (prod)
+├── docker-compose.yml           postgres + backend + frontend (build/start); app (prod)
 ├── Dockerfile                   Combined Next.js + FastAPI image (host :80 → :8080)
 ├── Dhara_logo.png               Brand mark (README / docs)
 ├── backend/                     FastAPI + openpyxl + LLM + Postgres + pgvector
 │   ├── main.py                  Process entry (`uvicorn main:app` → `app.main`)
 │   ├── app/                     API, services, psycopg2 store, MCP
 │   │   ├── api/routes/          HTTP: auth, kyds, catalogue, pdf, upload, dashboard, access
+│   │   ├── schemas/             Pydantic request/response models for /docs Try it out
 │   │   ├── db/                  psycopg.py, pdf_store.py, kyds_psycopg.py, SQLAlchemy repos
 │   │   ├── services/            ingestion, extraction, grouping, catalogue, metadata
+│   │   ├── workers/             extraction jobs + in-process job runner pool
 │   │   └── mcp/                 MCP tools (stdio `python -m app.mcp`, HTTP `/mcp`)
 │   ├── scripts/create_user.py   Admin user provisioning CLI
 │   ├── tests/                   test_nco_matching.py, test_pdf_pipeline.py
@@ -62,14 +64,45 @@ dhara-poc/
         └── lib/                 auth, llmKey, postPreview, pipeline.js, settings
 ```
 
+## Windows desktop app
+
+Run Dhara as a **local clickable app** on Windows (not the public website). Data
+stays on your PC. Optional local CPU AI via Ollama, tuned for **8 GB RAM**.
+
+**Setup (step-by-step for beginners):**
+[docs/deployment/desktop-windows.md](docs/deployment/desktop-windows.md)
+
+Package source: [`desktop/`](desktop/).
+
 ## Quick start (Docker)
 
 Requires Docker Compose. From the repo root:
 
 ```bash
 cp backend/.env.example backend/.env   # then edit secrets / keys
-make up                                 # postgres + backend :8000 + frontend :80
+
+# While developing (hot reload — API + Next dev on :3000):
+make dev
+
+# Production-like stack (Next build + start on :80):
+make up
+
 make urls                               # print local URLs
+```
+
+When you are done developing, stop the dev stack and switch back:
+
+```bash
+make dev-down
+make up
+```
+
+**Windows (no `make` installed):** from the repo root in PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stack.ps1 dev
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stack.ps1 dev-down
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stack.ps1 up
 ```
 
 
@@ -78,6 +111,7 @@ make urls                               # print local URLs
 | UI        | [http://localhost:80](http://localhost:80)                         |
 | API       | [http://localhost:8000](http://localhost:8000)                     |
 | API docs  | [http://localhost:8000/docs](http://localhost:8000/docs)           |
+| Worker    | Compose service `worker` (claims queued `pdf_jobs`)                |
 | Liveness  | [http://localhost:8000/api/live](http://localhost:8000/api/live)   |
 | Readiness | [http://localhost:8000/api/ready](http://localhost:8000/api/ready) |
 
@@ -100,7 +134,7 @@ or reset that volume:
 
 ```bash
 docker compose exec frontend npm ci
-# or: docker compose down && docker volume rm dhara-poc_frontend_node_modules && make up
+# or: docker compose down && docker volume rm dhara_frontend_node_modules && make up
 ```
 
 ## Setup (host backend/frontend + Docker Postgres)
@@ -184,10 +218,8 @@ curl http://localhost:8000/api/ready   # Postgres reachable (503 if not)
 docker exec -it dhara-postgres psql -U dhara -d dhara -c '\dt'
 ```
 
-Occupation matching uses a concordance CSV. Place one at
-`backend/data/nco_2015_concordance.csv` and it is auto-registered as **NCO 2015**
-in **Settings → Classification code configuration** (columns match
-`backend/data/nco_2015_concordance.csv.example`). Stewards can also upload
+**NCO 2015** is pre-configured from backend data and appears selected in
+**Settings → Classification code configuration**. Stewards can also upload
 additional standards there.
 
 ## Auth
