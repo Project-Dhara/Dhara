@@ -109,6 +109,8 @@ export default function Classify({
   const [skippedColumns, setSkippedColumns] = useState(() => new Set())
   /** Place names mined from published table titles (e.g. Report — West). */
   const [titlePlaceNames, setTitlePlaceNames] = useState([])
+  /** Per metadata group: title-place labels (for filtered District LGD fan-out). */
+  const [titlePlacesByGroup, setTitlePlacesByGroup] = useState({})
   const [titlePlacesMetaId, setTitlePlacesMetaId] = useState(null)
   const [titlePlacesDismissed, setTitlePlacesDismissed] = useState(false)
   const [titlePlacesLgdLoading, setTitlePlacesLgdLoading] = useState(false)
@@ -296,19 +298,31 @@ export default function Classify({
       const columns = perGroup.flatMap((g) => g.columns || [])
       const places = []
       const seen = new Set()
+      const placesByGroup = {}
       for (const g of perGroup) {
+        const mid = g.metadataId
+        const groupPlaces = []
+        const groupSeen = new Set()
         for (const p of g.places || []) {
-          const key = String(p || '').trim().toLowerCase()
-          if (!key || seen.has(key)) continue
-          seen.add(key)
-          places.push(String(p).trim())
+          const trimmed = String(p || '').trim()
+          const key = trimmed.toLowerCase()
+          if (!key) continue
+          if (!groupSeen.has(key)) {
+            groupSeen.add(key)
+            groupPlaces.push(trimmed)
+          }
+          if (!seen.has(key)) {
+            seen.add(key)
+            places.push(trimmed)
+          }
         }
+        if (mid && groupPlaces.length) placesByGroup[mid] = groupPlaces
       }
       const primaryMeta = perGroup.find((g) => (g.places || []).length)?.metadataId
         || perGroup[0]?.metadataId
         || ids[0]
         || null
-      return { columns, places, primaryMeta }
+      return { columns, places, placesByGroup, primaryMeta }
     })
 
     const loadRecent = () =>
@@ -326,9 +340,11 @@ export default function Classify({
       if (cancelled) return
       const raw = Array.isArray(payload) ? payload : (payload?.columns || [])
       const places = Array.isArray(payload) ? [] : (payload?.places || [])
+      const placesByGroup = Array.isArray(payload) ? {} : (payload?.placesByGroup || {})
       const primaryMeta = Array.isArray(payload) ? null : (payload?.primaryMeta || null)
       const columns = collapseEquivalentColumns(raw)
       setTitlePlaceNames(places)
+      setTitlePlacesByGroup(placesByGroup && typeof placesByGroup === 'object' ? placesByGroup : {})
       setTitlePlacesMetaId(primaryMeta)
       setTitlePlacesDismissed(false)
       setTitlePlacesLgdError('')
@@ -488,26 +504,32 @@ export default function Classify({
   const setCodeField = (rowIndex, field, value) => setCodeFieldFor(selectedCol, rowIndex, field, value)
 
   const persistTargets = (targets, rows, { markSavedName } = {}) => {
-    if (!rows || !targets?.length) return
-    const codes = rows.map((row) => ({ ...row }))
-    const byGroup = {}
+    if (!targets?.length) return
+    const defaultCodes = (rows || []).map((row) => ({ ...row }))
+    // One PATCH per (group, names…) with optional per-target codes (title-place fan-out).
+    const jobs = []
+    const byKey = new Map()
     targets.forEach((t) => {
       if (!t._metadataId || !t.name) return
-      if (!byGroup[t._metadataId]) byGroup[t._metadataId] = []
-      if (!byGroup[t._metadataId].includes(t.name)) byGroup[t._metadataId].push(t.name)
+      if (String(t._metadataId).startsWith('pending-')) return
+      const codes = Array.isArray(t.codes) ? t.codes.map((row) => ({ ...row })) : defaultCodes
+      if (!codes.length) return
+      const key = `${t._metadataId}::${JSON.stringify(codes)}`
+      if (!byKey.has(key)) {
+        byKey.set(key, { ownerId: t._metadataId, names: [], codes })
+      }
+      const bucket = byKey.get(key)
+      if (!bucket.names.includes(t.name)) bucket.names.push(t.name)
     })
-    const entries = Object.entries(byGroup)
-    if (!entries.length) {
-      if (markSavedName) setSavedCodes((prev) => ({ ...prev, [markSavedName]: codes }))
-      return
-    }
-    const live = entries.filter(([id]) => id && !String(id).startsWith('pending-'))
-    if (!live.length) {
-      if (markSavedName) setSavedCodes((prev) => ({ ...prev, [markSavedName]: codes }))
+    byKey.forEach((job) => jobs.push(job))
+    if (!jobs.length) {
+      if (markSavedName && defaultCodes.length) {
+        setSavedCodes((prev) => ({ ...prev, [markSavedName]: defaultCodes }))
+      }
       return
     }
     setSaving(true)
-    Promise.all(live.map(([ownerId, names]) =>
+    Promise.all(jobs.map(({ ownerId, names, codes }) =>
       fetch(`/api/catalogue/metadata-groups/${ownerId}/classifications`, withAuthHeaders({
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -525,11 +547,11 @@ export default function Classify({
       })
     ))
       .then(() => {
-        if (markSavedName) {
-          setSavedCodes((prev) => ({ ...prev, [markSavedName]: codes }))
+        if (markSavedName && defaultCodes.length) {
+          setSavedCodes((prev) => ({ ...prev, [markSavedName]: defaultCodes }))
           // Align draft for saved column(s); keep other columns' unsaved draft values.
           setColumnCodes((prev) => {
-            const next = { ...prev, [markSavedName]: codes }
+            const next = { ...prev, [markSavedName]: defaultCodes }
             draftFlushRef.current = {
               ...draftFlushRef.current,
               columnCodes: next,
@@ -550,16 +572,68 @@ export default function Classify({
       .finally(() => setSaving(false))
   }
 
+  const columnPersistTargets = (column) => {
+    if (!column) return []
+    const seen = new Set()
+    const out = []
+    const add = (name, mid) => {
+      const n = String(name || '').trim()
+      const id = mid
+      if (!n || !id || String(id).startsWith('pending-')) return
+      const key = `${id}::${n}`
+      if (seen.has(key)) return
+      seen.add(key)
+      out.push({ name: n, _metadataId: id })
+    }
+    add(column.name, column._metadataId)
+    for (const a of column.aliases || []) {
+      add(a.name || column.name, a._metadataId)
+    }
+    if (!out.length) {
+      add(column.name, column.aliases?.[0]?._metadataId)
+    }
+    return out
+  }
+
   const persistColumnCodes = (column, rows) => {
     if (!column || !rows) return
-    persistTargets(
-      [{
-        name: column.name,
-        _metadataId: column._metadataId || column.aliases?.[0]?._metadataId,
-      }],
-      rows,
-      { markSavedName: column.name },
-    )
+    const targets = column.name === TITLE_PLACES_COLUMN
+      ? titlePlacePersistTargets(rows)
+      : columnPersistTargets(column)
+    if (!targets.length) return
+    persistTargets(targets, rows, { markSavedName: column.name })
+  }
+
+  const titlePlacePersistTargets = (filledRows) => {
+    const filled = (filledRows || []).map((row) => ({ ...row }))
+    const groupMap = titlePlacesByGroup && typeof titlePlacesByGroup === 'object'
+      ? titlePlacesByGroup
+      : {}
+    const ids = Object.keys(groupMap).length
+      ? Object.keys(groupMap)
+      : (Array.isArray(metadataIds) ? metadataIds : (metadataIds ? [metadataIds] : []))
+        .filter((id) => id && !String(id).startsWith('pending-'))
+    const targets = []
+    for (const id of ids) {
+      const places = groupMap[id]
+      let codes = filled
+      if (Array.isArray(places) && places.length) {
+        const want = new Set(places.map((p) => String(p || '').trim().toLowerCase()).filter(Boolean))
+        codes = filled.filter((r) => want.has(String(r?.value || '').trim().toLowerCase()))
+      }
+      if (!codes.length) continue
+      targets.push({ name: TITLE_PLACES_COLUMN, _metadataId: id, codes })
+    }
+    // Fallback: single known group with full list (legacy / no per-group map).
+    if (!targets.length) {
+      const mid = titlePlacesMetaId
+        || classifiedColumns.find((c) => c._metadataId)?._metadataId
+        || (Array.isArray(metadataIds) ? metadataIds[0] : metadataIds)
+      if (mid && !String(mid).startsWith('pending-') && filled.length) {
+        targets.push({ name: TITLE_PLACES_COLUMN, _metadataId: mid, codes: filled })
+      }
+    }
+    return targets
   }
 
   const persistHarmoniseEntry = (entry, rows, { learnAliases = false } = {}) => {
@@ -1360,30 +1434,35 @@ export default function Classify({
     setNcoPanelOpen(false)
   }
 
+  const mapLgdMatchRows = (rows, matches) => (
+    (rows || []).map((row) => {
+      const m = matches[row.value]
+      if (!m) {
+        return { ...row, code: '-', definition: '-' }
+      }
+      if (!m.auto_fill) return row
+      const code = String(m.code || m.lgd_code || '').trim()
+      if (!code || !/^\d+$/.test(code)) {
+        return { ...row, code: '-', definition: '-' }
+      }
+      return {
+        ...row,
+        code,
+        definition: m.title != null && m.title !== ''
+          ? String(m.title)
+          : (m.name_english != null && m.name_english !== '' ? String(m.name_english) : row.definition),
+      }
+    })
+  )
+
   const applyLgdMatchRows = (targetCol, rows, matches) => {
     setLgdMatchesByCol((prev) => ({ ...prev, [targetCol]: matches }))
+    const nextRows = mapLgdMatchRows(rows, matches)
     setColumnCodes((prev) => {
       const current = prev[targetCol] || rows
-      const nextRows = current.map((row) => {
-        const m = matches[row.value]
-        if (!m) {
-          return { ...row, code: '-', definition: '-' }
-        }
-        if (!m.auto_fill) return row
-        const code = String(m.code || m.lgd_code || '').trim()
-        if (!code || !/^\d+$/.test(code)) {
-          return { ...row, code: '-', definition: '-' }
-        }
-        return {
-          ...row,
-          code,
-          definition: m.title != null && m.title !== ''
-            ? String(m.title)
-            : (m.name_english != null && m.name_english !== '' ? String(m.name_english) : row.definition),
-        }
-      })
-      return { ...prev, [targetCol]: nextRows }
+      return { ...prev, [targetCol]: mapLgdMatchRows(current, matches) }
     })
+    return nextRows
   }
 
   const suggestLgdCodes = () => {
@@ -1393,6 +1472,10 @@ export default function Classify({
     if (!targetCol || !columnOffersLgdSuggest(targetCol, rows)) return
     const values = rows.map((r) => r.value || r.code).filter(Boolean)
     if (!values.length) return
+    const colMeta = classifiedColumns.find((c) => c.name === targetCol)
+    const metaId = colMeta?._metadataId
+      || colMeta?.aliases?.[0]?._metadataId
+      || (Array.isArray(metadataIds) ? metadataIds[0] : metadataIds)
 
     setLgdPanelOpen(true)
     setLgdLoading(true)
@@ -1415,7 +1498,25 @@ export default function Classify({
         return res.json()
       })
       .then((data) => {
-        applyLgdMatchRows(targetCol, rows, data.matches || {})
+        const matches = data.matches || {}
+        const filled = applyLgdMatchRows(targetCol, rows, matches)
+        let persistList
+        if (targetCol === TITLE_PLACES_COLUMN) {
+          persistList = titlePlacePersistTargets(filled)
+        } else {
+          const targets = columnPersistTargets(colMeta).map((t) => ({
+            ...t,
+            name: t.name || targetCol,
+          }))
+          persistList = targets.length
+            ? targets
+            : (metaId && !String(metaId).startsWith('pending-')
+              ? [{ name: targetCol, _metadataId: metaId }]
+              : [])
+        }
+        if (persistList.length) {
+          persistTargets(persistList, filled, { markSavedName: targetCol })
+        }
       })
       .catch((e) => setLgdError(e.message))
       .finally(() => setLgdLoading(false))
@@ -1434,13 +1535,14 @@ export default function Classify({
 
   const suggestTitlePlacesLgd = () => {
     if (!titlePlaceNames.length || titlePlacesLgdLoading) return
-    const metaId = titlePlacesMetaId
-      || classifiedColumns.find((c) => c._metadataId)?._metadataId
-      || (Array.isArray(metadataIds) ? metadataIds[0] : metadataIds)
-    if (!metaId || String(metaId).startsWith('pending-')) {
+    const seedTargets = titlePlacePersistTargets(
+      titlePlaceNames.map((value) => ({ value, code: '', definition: '' })),
+    )
+    if (!seedTargets.length) {
       setTitlePlacesLgdError('Publish a metadata group before suggesting LGD for title places.')
       return
     }
+    const metaId = seedTargets[0]._metadataId
     const rows = titlePlaceNames.map((value) => ({
       value,
       code: '',
@@ -1466,11 +1568,8 @@ export default function Classify({
     setTitlePlacesLgdLoading(true)
     setTitlePlacesLgdError('')
     setLgdPanelOpen(true)
-    persistTargets(
-      [{ name: TITLE_PLACES_COLUMN, _metadataId: metaId }],
-      rows,
-      { markSavedName: TITLE_PLACES_COLUMN },
-    )
+    // Seed every district folder group (empty codes); filled LGD follows match.
+    persistTargets(seedTargets, rows, { markSavedName: TITLE_PLACES_COLUMN })
     fetch('/api/catalogue/match-lgd', withAuthHeaders({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1489,7 +1588,14 @@ export default function Classify({
         return res.json()
       })
       .then((data) => {
-        applyLgdMatchRows(TITLE_PLACES_COLUMN, rows, data.matches || {})
+        const matches = data.matches || {}
+        const filled = applyLgdMatchRows(TITLE_PLACES_COLUMN, rows, matches)
+        // Fan out filled LGD to each folder group (filtered to that group's places).
+        persistTargets(
+          titlePlacePersistTargets(filled),
+          filled,
+          { markSavedName: TITLE_PLACES_COLUMN },
+        )
         setTitlePlacesDismissed(true)
       })
       .catch((e) => {

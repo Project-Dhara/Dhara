@@ -1,0 +1,31 @@
+# Dev overlay — use with: make dev  (or COMPOSE_FILE=docker-compose.yml:docker-compose.dev.yml)
+# API auto-reloads; frontend runs `npm run dev` on :3000 with a source bind-mount.
+# Production `make up` still uses the default compose file only (build + start on :80).
+services:
+  backend:
+    command:
+      [
+        "uvicorn",
+        "main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--reload",
+      ]
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.dev
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - dhara_frontend_dev_node_modules:/app/node_modules
+    environment:
+      BACKEND_ORIGIN: http://backend:8000
+    # Override production image CMD (npm run start); dev Dockerfile runs `next dev`.
+
+volumes:
+  dhara_frontend_dev_node_modules:

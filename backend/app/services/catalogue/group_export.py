@@ -17,11 +17,18 @@ from typing import Any, Optional
 import psycopg2.extras
 
 from app.services.classification.classifications import _normalize_classification_values
+from app.services.classification.title_places import (
+    _candidate_from_title,
+    is_delhi_area_short_form,
+)
 from app.services.ingestion.wizard.table_export import (
     safe_zip_download_stem,
     safe_zip_entry_stem,
     table_to_excel_bytes,
 )
+
+# Matches Classify.jsx TITLE_PLACES_COLUMN — synthetic title-place LGD dimension.
+_TITLE_PLACE_COLUMN = "District"
 
 # Catalogue fields written to the Metadata sheet (label, db column).
 _METADATA_SHEET_FIELDS: tuple[tuple[str, str], ...] = (
@@ -158,7 +165,16 @@ _LGD_GEO_TOKEN_RE = re.compile(
 )
 
 NCO_CODE_HEADER = "NCO 2015 codes"
+NCO_DEF_HEADER = "NCO definition"
 LGD_CODE_HEADER = "LGD codes"
+LGD_DEF_HEADER = "LGD definition"
+GENERIC_CODE_HEADER = "Code"
+GENERIC_DEF_HEADER = "Definition"
+
+
+def _normalize_classif_col_key(name: str) -> str:
+    """Collapse spaces/underscores so Marriage Act ↔ Marriage_Act."""
+    return re.sub(r"[\s_\-./]+", "", str(name or "").lower())
 
 
 def _is_occupation_column(name: str) -> bool:
@@ -193,12 +209,28 @@ def _is_lgd_column(name: str) -> bool:
     return True
 
 
-def _preferred_code_header(col: str) -> str:
-    if _is_occupation_column(col):
-        return NCO_CODE_HEADER
-    if _is_lgd_column(col):
-        return LGD_CODE_HEADER
-    return "Code"
+# Integrated standards: (predicate, code_header, def_header). Order matters —
+# first match wins. Future standards (e.g. NIC) add one entry here.
+STANDARD_COLUMN_HEADERS: tuple[tuple[Any, str, str], ...] = (
+    (_is_occupation_column, NCO_CODE_HEADER, NCO_DEF_HEADER),
+    (_is_lgd_column, LGD_CODE_HEADER, LGD_DEF_HEADER),
+)
+
+
+def _standard_headers_for(col: str) -> Optional[tuple[str, str]]:
+    for predicate, code_hdr, def_hdr in STANDARD_COLUMN_HEADERS:
+        if predicate(col):
+            return code_hdr, def_hdr
+    return None
+
+
+def _is_standard_column(col: str) -> bool:
+    return _standard_headers_for(col) is not None
+
+
+def _generic_bracket_headers(col: str) -> tuple[str, str]:
+    leaf = str(col or "").strip() or "column"
+    return f"{GENERIC_CODE_HEADER} ({leaf})", f"{GENERIC_DEF_HEADER} ({leaf})"
 
 
 def _unique_header(base: str, taken: set[str]) -> str:
@@ -210,59 +242,91 @@ def _unique_header(base: str, taken: set[str]) -> str:
     return f"{base} ({n})"
 
 
-def _code_def_names(col: str, taken: set[str]) -> tuple[str, str]:
-    """Standard-aware Code header + always-Definition; uniquify with (2), (3), …"""
-    code_name = _unique_header(_preferred_code_header(col), taken)
-    def_name = _unique_header("Definition", taken | {code_name})
-    return code_name, def_name
-
-
 def _header_matches_preferred(name: str, preferred: str) -> bool:
     if name == preferred:
         return True
     return bool(re.fullmatch(re.escape(preferred) + r" \(\d+\)", name))
 
 
-def _is_definition_header(name: str) -> bool:
-    return name == "Definition" or bool(re.fullmatch(r"Definition \(\d+\)", name))
+def _lookups_by_norm(
+    classifications: dict,
+) -> dict[str, dict[str, tuple[str, str]]]:
+    raw_lookups = _lookup_maps(classifications)
+    out: dict[str, dict[str, tuple[str, str]]] = {}
+    for name, mapping in raw_lookups.items():
+        nk = _normalize_classif_col_key(name)
+        if nk and nk not in out:
+            out[nk] = mapping
+    return out
 
 
-def _pair_already_present(col: str, columns: list[str]) -> bool:
-    """True when enrichment for this column is already in the grid.
+def _classified_table_cols(
+    columns: list[str],
+    lookups_by_norm: dict[str, dict[str, tuple[str, str]]],
+) -> list[str]:
+    """Table leaf names that have a filled classification lookup."""
+    out: list[str] = []
+    for col in columns:
+        if lookups_by_norm.get(_normalize_classif_col_key(col)):
+            out.append(col)
+    return out
 
-    Covers legacy mid-table inserts (immediately after the source column) and
-    end-append layouts with NCO / LGD / Code (+ uniquified) headers followed
-    by a Definition header. A bare data column named ``Code`` does not count.
+
+def _preferred_pair_bases(col: str, *, bracket_generics: bool = True) -> tuple[str, str]:
+    """Preferred Code/Definition header bases before uniquify.
+
+    Integrated standards keep branded LGD/NCO headers. Manual / Fill-with-AI
+    columns always use ``Code ({leaf})`` / ``Definition ({leaf})``.
+    ``bracket_generics`` is kept for call-site compatibility (always treated as True).
+    """
+    std = _standard_headers_for(col)
+    if std:
+        return std
+    return _generic_bracket_headers(col)
+
+
+def _pair_already_present(
+    col: str,
+    columns: list[str],
+    code_base: str,
+    def_base: str,
+) -> bool:
+    """True when this column's enrichment pair is already in the grid.
+
+    Matches preferred bases (incl. ``Code (2)`` variants), legacy mid-table
+    inserts, and ``{col} Code`` synonyms — not an unrelated pair for another
+    classified column.
     """
     try:
         i = columns.index(col)
     except ValueError:
         return False
-    preferred = _preferred_code_header(col)
-    if i + 2 < len(columns):
-        nxt = (columns[i + 1], columns[i + 2])
-        if nxt in {
-            ("Code", "Definition"),
-            (preferred, "Definition"),
-            (f"{col} Code", f"{col} Definition"),
-            (f"{col}_Code", f"{col}_Definition"),
-        }:
+
+    synonyms = {
+        (code_base, def_base),
+        (f"{col} Code", f"{col} Definition"),
+        (f"{col}_Code", f"{col}_Definition"),
+        _generic_bracket_headers(col),
+    }
+    std = _standard_headers_for(col)
+    if std:
+        synonyms.add(std)
+        synonyms.add((std[0], GENERIC_DEF_HEADER))
+
+    def _matches_pair(left: str, right: str) -> bool:
+        if (left, right) in synonyms:
             return True
-        if _header_matches_preferred(columns[i + 1], preferred) and _is_definition_header(
-            columns[i + 2]
+        if _header_matches_preferred(left, code_base) and _header_matches_preferred(
+            right, def_base
         ):
             return True
-    # End-append: preferred code header family appears after this column with
-    # an adjacent Definition pair (not a coincidental data column named Code).
-    for j in range(i + 1, len(columns) - 1):
-        if _header_matches_preferred(columns[j], preferred) and _is_definition_header(
-            columns[j + 1]
-        ):
-            return True
-        if columns[j] in {f"{col} Code", f"{col}_Code"} and columns[j + 1] in {
-            f"{col} Definition",
-            f"{col}_Definition",
-        }:
+        return False
+
+    if i + 2 < len(columns) and _matches_pair(columns[i + 1], columns[i + 2]):
+        return True
+
+    for j in range(len(columns) - 1):
+        if _matches_pair(columns[j], columns[j + 1]):
             return True
     return False
 
@@ -272,30 +336,31 @@ def append_code_definition_columns(
     rows: list[dict],
     classifications: dict,
 ) -> tuple[list[str], list[dict]]:
-    """Append ``Code`` / ``Definition`` pairs at the end for classified columns.
+    """Append Code / Definition pairs at the end for classified columns.
 
     Original column order is preserved. Values are filled by matching each
     row's source cell against the classification code list (case-insensitive).
-    Unmatched cells get empty strings. Code headers use NCO / LGD / Code by
-    column-name heuristics; Definition stays ``Definition`` (uniquified).
+    Classification keys match leaf names after normalizing spaces/underscores.
+    Headers: branded LGD/NCO for integrated standards; otherwise
+    ``Code ({col})`` / ``Definition ({col})`` for manual / Fill-with-AI columns.
     """
-    lookups = _lookup_maps(classifications)
-    if not lookups or not columns:
+    lookups_by_norm = _lookups_by_norm(classifications)
+    if not lookups_by_norm or not columns:
         return columns, rows
 
-    # Only enrich columns that appear in both the table and the code lists.
-    # Skip if Code/Definition were already appended (re-download safety).
-    enrich_cols = []
-    taken = set(columns)
+    classified = _classified_table_cols(columns, lookups_by_norm)
+    if not classified:
+        return columns, rows
+
+    enrich_cols: list[str] = []
     planned: dict[str, tuple[str, str]] = {}
-    for col in columns:
-        if col not in lookups:
+    taken = set(columns)
+    for col in classified:
+        code_base, def_base = _preferred_pair_bases(col)
+        if _pair_already_present(col, columns, code_base, def_base):
             continue
-        if _pair_already_present(col, columns):
-            continue
-        code_name, def_name = _code_def_names(col, taken)
-        if code_name in taken or def_name in taken:
-            continue
+        code_name = _unique_header(code_base, taken)
+        def_name = _unique_header(def_base, taken | {code_name})
         enrich_cols.append(col)
         planned[col] = (code_name, def_name)
         taken.add(code_name)
@@ -314,11 +379,147 @@ def append_code_definition_columns(
         out = dict(row)
         for col in enrich_cols:
             code_name, def_name = planned[col]
-            code, definition = lookups[col].get(_norm_key(row.get(col)), ("", ""))
+            mapping = lookups_by_norm[_normalize_classif_col_key(col)]
+            code, definition = mapping.get(_norm_key(row.get(col)), ("", ""))
             out[code_name] = code
             out[def_name] = definition
         new_rows.append(out)
     return new_columns, new_rows
+
+
+def _district_codes_from_classifications(classifications: dict) -> list:
+    """District code list; match key via normalize (District ↔ district)."""
+    if not isinstance(classifications, dict):
+        return []
+    want = _normalize_classif_col_key(_TITLE_PLACE_COLUMN)
+    for name, codes in classifications.items():
+        if _normalize_classif_col_key(str(name)) != want:
+            continue
+        if isinstance(codes, list):
+            return codes
+        return list(codes or [])
+    return []
+
+
+def _district_value_labels(classifications: dict) -> dict[str, str]:
+    """normalized value → steward display value for filled District codes."""
+    out: dict[str, str] = {}
+    raw = _district_codes_from_classifications(classifications)
+    for entry in _normalize_classification_values(raw):
+        value = str(entry.get("value") or "").strip()
+        code = str(entry.get("code") or "").strip()
+        definition = str(entry.get("definition") or "").strip()
+        if not value or (not code and not definition):
+            continue
+        key = _norm_key(value)
+        if key and key not in out:
+            out[key] = value
+    return out
+
+
+def _place_from_text(raw: Any) -> Optional[str]:
+    """Extract a place label from a title/geography string (no classification required)."""
+    place = _candidate_from_title(str(raw or ""))
+    if place:
+        return place
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    # Per-district folders are often titled just "West" / "Central".
+    if is_delhi_area_short_form(text):
+        return text
+    folded = _norm_key(text)
+    # "West — Marriage …" (place first)
+    for sep in (" — ", " – ", " - ", "—", "–"):
+        if sep in text:
+            head = text.split(sep, 1)[0].strip()
+            if head and is_delhi_area_short_form(head):
+                return head
+    if folded and is_delhi_area_short_form(folded):
+        return text.strip()
+    return None
+
+
+def resolve_export_title_place(
+    table_title: Any,
+    group: Optional[dict],
+    classifications: dict,
+) -> Optional[str]:
+    """Pick District label for export inject (canonical steward value when known).
+
+    Only resolves when classifications already have filled District codes
+    (Suggest LGD / Save). Order: dataset title → group title → geography →
+    single filled District entry. Multiple District values require a
+    title/geography match — no guessing and no live LGD lookup.
+    """
+    labels = _district_value_labels(classifications)
+    if not labels:
+        return None
+
+    def _match_place(raw: Any) -> Optional[str]:
+        place = _place_from_text(raw)
+        if place and _norm_key(place) in labels:
+            return labels[_norm_key(place)]
+        folded = _norm_key(raw)
+        if folded in labels:
+            return labels[folded]
+        # Group folders: "West — Marriage …" leading label vs steward list.
+        if folded:
+            for key, display in labels.items():
+                if not folded.startswith(key):
+                    continue
+                if len(folded) == len(key):
+                    return display
+                nxt = folded[len(key)]
+                if nxt in " \t—–-,|/":
+                    return display
+        return None
+
+    found = _match_place(table_title)
+    if found:
+        return found
+
+    group = group or {}
+    for text in (group.get("title"), group.get("geography")):
+        found = _match_place(text)
+        if found:
+            return found
+
+    if len(labels) == 1:
+        return next(iter(labels.values()))
+    return None
+
+
+def inject_title_place_column(
+    columns: list[str],
+    rows: list[dict],
+    classifications: dict,
+    title: Any,
+    group: Optional[dict] = None,
+) -> tuple[list[str], list[dict], dict]:
+    """Project a title-derived District leaf when steward District LGD is saved.
+
+    Returns ``(columns, rows, classifications)`` unchanged when codes were never
+    filled in Classify — download does not invent LGD codes.
+    """
+    cls = classifications or {}
+    if any(str(c or "").strip().lower() == "district" for c in (columns or [])):
+        return columns, rows, cls
+    place = resolve_export_title_place(title, group, cls)
+    if not place:
+        return columns, rows, cls
+    labels = _district_value_labels(cls)
+    key = _norm_key(place)
+    if key not in labels:
+        return columns, rows, cls
+    display = labels[key]
+    new_columns = list(columns or []) + [_TITLE_PLACE_COLUMN]
+    new_rows: list[dict] = []
+    for row in rows or []:
+        out = dict(row)
+        out[_TITLE_PLACE_COLUMN] = display
+        new_rows.append(out)
+    return new_columns, new_rows, cls
 
 
 def _leaf_names_from_schema_columns(columns: list) -> list[str]:
@@ -566,12 +767,64 @@ def _columns_and_rows_from_dataset(conn, dataset_id: str) -> tuple[list[str], li
     return list(table.get("_leaf_names") or _leaf_names_from_schema_columns(table.get("columns") or [])), rows
 
 
+def _classification_list_filled(codes: Any) -> bool:
+    """True when any entry has a non-empty code or definition."""
+    for entry in _normalize_classification_values(codes):
+        if str(entry.get("code") or "").strip() or str(entry.get("definition") or "").strip():
+            return True
+    return False
+
+
 def _merge_classifications(primary: dict, fallback: dict) -> dict:
-    """Prefer per-dataset lists; fill missing columns from the group."""
-    merged = dict(fallback or {})
+    """Merge dataset + group classification maps for export.
+
+    Same dimension under ``Marriage Act`` / ``Marriage_Act`` is one key
+    (normalized). Prefer a list that has filled codes/definitions; when both
+    are filled, prefer the dataset (primary). Empty seed lists on the dataset
+    must not wipe steward-filled group lists.
+    """
+    # norm_key → (display_name, codes)
+    by_norm: dict[str, tuple[str, Any]] = {}
+
+    def _consider(name: Any, codes: Any, *, prefer_if_tied: bool) -> None:
+        if not name or not codes:
+            return
+        nk = _normalize_classif_col_key(str(name))
+        if not nk:
+            return
+        filled = _classification_list_filled(codes)
+        if nk not in by_norm:
+            by_norm[nk] = (str(name), codes)
+            return
+        prev_name, prev_codes = by_norm[nk]
+        prev_filled = _classification_list_filled(prev_codes)
+        if filled and not prev_filled:
+            by_norm[nk] = (str(name), codes)
+        elif filled and prev_filled and prefer_if_tied:
+            by_norm[nk] = (str(name), codes)
+        elif not filled and not prev_filled and prefer_if_tied:
+            by_norm[nk] = (str(name), codes)
+        else:
+            # Keep previous (typically group filled, or earlier display name).
+            _ = prev_name
+
+    # Group / fallback first, then dataset / primary (wins when both filled).
+    for name, codes in (fallback or {}).items():
+        _consider(name, codes, prefer_if_tied=False)
     for name, codes in (primary or {}).items():
-        if codes:
-            merged[name] = codes
+        _consider(name, codes, prefer_if_tied=True)
+
+    return {display: codes for display, codes in by_norm.values()}
+
+
+def _union_filled_dataset_classifications(datasets: list[dict]) -> dict:
+    """Merge classifications from every dataset in a folder group (filled wins)."""
+    merged: dict = {}
+    for ds in datasets or []:
+        ds_cls = _parse_json(ds.get("classifications"), {})
+        if not isinstance(ds_cls, dict) or not ds_cls:
+            continue
+        merged = _merge_classifications(ds_cls, merged)
     return merged
 
 
@@ -654,6 +907,12 @@ def _write_group_tables_to_zip(
     group_cls = _parse_json(group.get("classifications"), {})
     if not isinstance(group_cls, dict):
         group_cls = {}
+    # Sibling datasets may hold filled District / AI lists the group JSON lacks —
+    # union once so every table in the folder can inject LGD + Code/Definition.
+    group_export_cls = _merge_classifications(
+        _union_filled_dataset_classifications(datasets),
+        group_cls,
+    )
     metadata_pairs = _metadata_pairs_from_group(group)
     nmds_pairs = _nmds_pairs_from_raw(group.get("nmds_concepts"))
     prefix = path_prefix or ""
@@ -668,14 +927,21 @@ def _write_group_tables_to_zip(
         ds_cls = _parse_json(ds.get("classifications"), {})
         if not isinstance(ds_cls, dict):
             ds_cls = {}
-        classifications = _merge_classifications(ds_cls, group_cls)
+        classifications = _merge_classifications(ds_cls, group_export_cls)
+        # Capture length before title-place inject so District + LGD cols append
+        # to export_columns (base schema has no synthetic District leaf).
+        orig_leaf_count = len(leaf_names)
+        table_title = base.get("title") or ds.get("title") or ""
+        leaf_names, rows, classifications = inject_title_place_column(
+            leaf_names, rows, classifications, table_title, group=group,
+        )
         new_leaf_names, rows = append_code_definition_columns(
             leaf_names, rows, classifications,
         )
         # Keep base column objects (with header_path) for multi-level headers;
         # append enrichment as single-level columns on the right.
         export_columns = list(base.get("columns") or [])
-        for name in new_leaf_names[len(leaf_names):]:
+        for name in new_leaf_names[orig_leaf_count:]:
             export_columns.append({"name": name, "header_path": [name]})
         table = {
             "title": base.get("title") or ds["dataset_id"],

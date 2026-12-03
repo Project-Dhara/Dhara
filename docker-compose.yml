@@ -1,6 +1,7 @@
 # Full stack: Postgres + FastAPI + Next.js (production build).
-#   docker compose up -d --build
-# Frontend image runs `npm run build` then `npm run start` (no hot reload).
+#   make up
+# Frontend image runs `npm run build` then `npm run start` on host :80 (no hot reload).
+# While developing use `make dev` (docker-compose.dev.yml): uvicorn --reload + `npm run dev` on :3000.
 # Combined single-container prod image on host :80 (Cloudflare):
 #   docker compose --profile prod up -d --build app postgres
 services:

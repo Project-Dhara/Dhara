@@ -80,8 +80,29 @@ Requires Docker Compose. From the repo root:
 
 ```bash
 cp backend/.env.example backend/.env   # then edit secrets / keys
-make up                                 # postgres + API :8000 + worker + frontend :80
+
+# While developing (hot reload — API + Next dev on :3000):
+make dev
+
+# Production-like stack (Next build + start on :80):
+make up
+
 make urls                               # print local URLs
+```
+
+When you are done developing, stop the dev stack and switch back:
+
+```bash
+make dev-down
+make up
+```
+
+**Windows (no `make` installed):** from the repo root in PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stack.ps1 dev
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stack.ps1 dev-down
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stack.ps1 up
 ```
 
 
