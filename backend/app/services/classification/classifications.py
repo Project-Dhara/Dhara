@@ -468,12 +468,24 @@ def get_metadata_group_classifications(conn, metadata_id):
         norm = _normalize_classification_values(codes)
         if not norm:
             continue
-        columns.append({
+        col = {
             "name": name,
             "concept": name,
             "note": "",
             "codes": norm,
-        })
+        }
+        if isinstance(codes, dict):
+            for pk in (
+                "confirmedClassificationStandardId",
+                "confirmedClassificationStandardVersion",
+                "confirmedHeaderCode",
+                "confirmedHeaderDefinition",
+                "suggestionSourceStandardId",
+                "columnId",
+            ):
+                if pk in codes and codes[pk] is not None:
+                    col[pk] = codes[pk]
+        columns.append(col)
     if not columns:
         # Last resort: rebuild from linked dataset rows (SQL / no workbook).
         try:
@@ -594,6 +606,9 @@ def _normalize_classification_values(vals) -> list:
         s = vals.strip()
         return [{"code": "", "value": s, "definition": None}] if s else []
     if isinstance(vals, dict):
+        # Phase 3+ column meta bag: {codes: [...], confirmedClassificationStandardId, …}
+        if isinstance(vals.get("codes"), list):
+            return _normalize_classification_values(vals.get("codes"))
         # Single code-list entry shaped as a dict.
         if any(k in vals for k in ("code", "value", "definition")):
             return [_normalize_code_entry(vals)]
@@ -731,12 +746,54 @@ def _expand_alias_names(classifications, names, codes):
 
 def update_metadata_group_classification_column(
     conn, metadata_id, column_name, codes, column_names=None, expand_aliases=True,
+    provenance: dict | None = None,
 ):
     """Persist code/definition rows to the metadata group and every linked
-    dataset table. expand_aliases copies to hidden same-value columns."""
+    dataset table. expand_aliases copies to hidden same-value columns.
+
+    ``provenance`` (optional) stores confirmed standard id/version + snapped
+    headers on the column meta bag. Cleared automatically when no codes remain.
+    """
+    from app.services.classification.provenance import (
+        column_has_confirmed_codes,
+        reset_provenance_if_empty,
+    )
+
     names = [n for n in (column_names or [column_name]) if n]
     if not names:
         return False
+
+    def _pack(existing, new_codes):
+        """Merge codes list with provenance into column meta dict."""
+        meta = {}
+        if isinstance(existing, dict) and "codes" in existing:
+            meta = {k: v for k, v in existing.items() if k != "codes"}
+        elif isinstance(existing, dict) and any(
+            k.startswith("confirmed") or k in ("suggestionSourceStandardId", "columnId")
+            for k in existing
+        ):
+            meta = {k: v for k, v in existing.items() if k != "codes"}
+        if provenance:
+            for k, v in provenance.items():
+                if v is not None:
+                    meta[k] = v
+        packed = {**meta, "codes": new_codes}
+        if not column_has_confirmed_codes(new_codes):
+            packed = reset_provenance_if_empty(packed)
+            # Keep suggestion source + columnId even when codes cleared.
+            if isinstance(existing, dict):
+                for keep in ("suggestionSourceStandardId", "columnId"):
+                    if keep in existing and keep not in packed:
+                        packed[keep] = existing[keep]
+            packed["codes"] = new_codes
+            # If still only codes key, store as list for legacy readers.
+            if set(packed.keys()) == {"codes"}:
+                return new_codes
+        # Always store meta bag when provenance present.
+        if any(k != "codes" for k in packed):
+            return packed
+        return new_codes
+
     with conn.cursor() as cur:
         cur.execute("SELECT classifications FROM metadata_groups WHERE metadata_id = %s FOR UPDATE", (metadata_id,))
         row = cur.fetchone()
@@ -746,7 +803,7 @@ def update_metadata_group_classification_column(
         if expand_aliases:
             names = _expand_alias_names(classifications, names, codes)
         for name in names:
-            classifications[name] = codes
+            classifications[name] = _pack(classifications.get(name), codes)
         cur.execute(
             "UPDATE metadata_groups SET classifications = %s WHERE metadata_id = %s",
             (json.dumps(classifications), metadata_id),
@@ -760,8 +817,9 @@ def update_metadata_group_classification_column(
             ds_names = _expand_alias_names(ds_cls, names, codes) if expand_aliases else names
             changed = False
             for name in ds_names:
-                if ds_cls.get(name) != codes:
-                    ds_cls[name] = codes
+                packed = _pack(ds_cls.get(name), codes)
+                if ds_cls.get(name) != packed:
+                    ds_cls[name] = packed
                     changed = True
             if changed:
                 cur.execute(

@@ -178,6 +178,9 @@ export function buildBackendEnv(
     // only after Stage 4 logs justify it across multiple timed runs.
     DHARA_OLLAMA_KEEP_ALIVE: '30m',
     DHARA_METADATA_WARMUP: '1',
+    // Same default as docker-compose: convert-spec upload + Confirm-only matching.
+    // NCO aliases stay off while this is on (unless DHARA_NCO_ALIASES is forced).
+    DHARA_GENERIC_TAXONOMY: '1',
   }
 
   if (role === 'api') {

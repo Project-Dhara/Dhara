@@ -148,11 +148,18 @@ def normalize_occupation_value_safe(raw: str) -> str:
     return normalize_occupation_value(raw)
 
 
+_POISON_MATCH_SOURCES = frozenset({"llm", "nco_pipeline", "auto", "auto_fill", "seed"})
+
+
 def upsert_nco_aliases(conn, aliases: list, source: str = "steward", nco_version: str = DEFAULT_NCO_VERSION) -> dict:
     """Persist steward-verified occupation → NCO mappings.
 
+    Only items marked ``steward_verified`` / ``verified`` are written. Rows whose
+    match source is llm / nco_pipeline / auto are rejected (poisoned-alias guard).
+
     Never silently overwrites a different code. Returns::
-        {"saved": int, "skipped": int, "conflicts": [...], "rejected_ambiguous": [...]}
+        {"saved": int, "skipped": int, "conflicts": [...], "rejected_ambiguous": [...],
+         "rejected_unverified": [...]}
     """
     from app.services.classification.nco_matching import (
         is_non_occupation_aggregate,
@@ -165,12 +172,14 @@ def upsert_nco_aliases(conn, aliases: list, source: str = "steward", nco_version
     skipped = 0
     conflicts = []
     rejected_ambiguous = []
+    rejected_unverified = []
     if not aliases:
         return {
             "saved": 0,
             "skipped": 0,
             "conflicts": [],
             "rejected_ambiguous": [],
+            "rejected_unverified": [],
         }
 
     version = (nco_version or DEFAULT_NCO_VERSION).strip() or DEFAULT_NCO_VERSION
@@ -187,14 +196,25 @@ def upsert_nco_aliases(conn, aliases: list, source: str = "steward", nco_version
                 "division", "subdivision", "group", "family", "occupation",
             ):
                 continue
+            match_src = str(
+                a.get("match_source") or a.get("result_source") or a.get("row_source") or ""
+            ).strip().lower()
+            steward_ok = bool(a.get("steward_verified") or a.get("verified"))
+            if match_src in _POISON_MATCH_SOURCES or not steward_ok:
+                rejected_unverified.append({
+                    "normalized_value": norm,
+                    "attempted_code": code,
+                    "match_source": match_src or None,
+                    "reason": "Alias write requires explicit steward verification; llm/nco_pipeline/auto rows are rejected.",
+                })
+                continue
             if is_non_occupation_aggregate(raw):
                 continue
             if not looks_like_nco_code(code):
                 continue
             if not is_usable_nco_alias({"code": code}, raw):
                 continue
-            if level == "group":
-                level = "subdivision"
+            # Keep level=group as group (never remap to subdivision).
             # Do not auto-learn generic/span-class labels in 0.1.0.
             if norm in _AMBIGUOUS_LEGACY_NORMS or a.get("ambiguous"):
                 rejected_ambiguous.append({
@@ -298,6 +318,7 @@ def upsert_nco_aliases(conn, aliases: list, source: str = "steward", nco_version
     conn.commit()
     return {
         "saved": saved,
+        "rejected_unverified": rejected_unverified,
         "skipped": skipped,
         "conflicts": conflicts,
         "rejected_ambiguous": rejected_ambiguous,

@@ -272,13 +272,42 @@ def _classified_table_cols(
     return out
 
 
-def _preferred_pair_bases(col: str, *, bracket_generics: bool = True) -> tuple[str, str]:
+def _snapped_headers_for(col: str, classifications: dict | None) -> tuple[str, str] | None:
+    """Use Confirm-time snapped headers when present (Phase 6)."""
+    if not isinstance(classifications, dict):
+        return None
+    raw = classifications.get(col)
+    if raw is None:
+        # Try case-insensitive / normalized key match.
+        target = _normalize_classif_col_key(col)
+        for name, val in classifications.items():
+            if _normalize_classif_col_key(str(name)) == target:
+                raw = val
+                break
+    if not isinstance(raw, dict):
+        return None
+    hc = raw.get("confirmedHeaderCode")
+    hd = raw.get("confirmedHeaderDefinition")
+    if hc and hd:
+        return str(hc), str(hd)
+    return None
+
+
+def _preferred_pair_bases(
+    col: str,
+    *,
+    bracket_generics: bool = True,
+    classifications: dict | None = None,
+) -> tuple[str, str]:
     """Preferred Code/Definition header bases before uniquify.
 
-    Integrated standards keep branded LGD/NCO headers. Manual / Fill-with-AI
+    Prefer snapped confirmed headers (no NCO special-case in export). Else
+    integrated standards keep branded LGD/NCO headers. Manual / Fill-with-AI
     columns always use ``Code ({leaf})`` / ``Definition ({leaf})``.
-    ``bracket_generics`` is kept for call-site compatibility (always treated as True).
     """
+    snapped = _snapped_headers_for(col, classifications)
+    if snapped:
+        return snapped
     std = _standard_headers_for(col)
     if std:
         return std
@@ -355,8 +384,18 @@ def append_code_definition_columns(
     enrich_cols: list[str] = []
     planned: dict[str, tuple[str, str]] = {}
     taken = set(columns)
+    # Collect preferred bases then uniquify across columns (same-standard collision).
+    preferred_pairs: list[tuple[str, str, str]] = []
     for col in classified:
-        code_base, def_base = _preferred_pair_bases(col)
+        code_base, def_base = _preferred_pair_bases(col, classifications=classifications)
+        preferred_pairs.append((col, code_base, def_base))
+    try:
+        from app.services.classification.provenance import uniquify_headers
+
+        preferred_pairs = uniquify_headers(preferred_pairs)
+    except Exception:
+        pass
+    for col, code_base, def_base in preferred_pairs:
         if _pair_already_present(col, columns, code_base, def_base):
             continue
         code_name = _unique_header(code_base, taken)

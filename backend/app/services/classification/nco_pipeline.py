@@ -952,6 +952,12 @@ def _batch_rerank(query_text, query_tokens, idxs, index):
 
 
 def _combine(signals: dict[str, float], use_context: bool, use_hierarchy: bool, level: str = "occupation") -> float:
+    """Weighted blend of retrieval signals.
+
+    Occupation always keeps the 0.10 ``alias`` slot in the denominator even when
+    the alias signal is 0 (Phase 1: aliases disabled). Do **not** drop that
+    weight to "renormalize" — that would silently inflate occupation scores.
+    """
     weights = _LEVEL_WEIGHTS.get(level) or _WEIGHTS
     names = ["semantic", "rerank", "lexical"]
     if level == "occupation" or signals.get("alias"):
@@ -1059,12 +1065,28 @@ _LEVEL_REASON = {
 }
 
 
-def _mixed_alternatives(items, chosen, limit=4):
+def _mixed_alternatives(items, chosen, limit=None):
+    from app.services.classification.taxonomy_flags import generic_taxonomy_enabled
+
+    if limit is None:
+        limit = 8 if generic_taxonomy_enabled() else 4
     alts = []
     seen = set()
     if chosen is not None:
         seen.add((chosen.get("level"), chosen.get("code")))
-    for item in sorted(items, key=lambda it: it["score"], reverse=True):
+    # Prefer best-per-level first when Confirm-only is on.
+    ordered = sorted(items, key=lambda it: it["score"], reverse=True)
+    if generic_taxonomy_enabled():
+        best_level = {}
+        rest = []
+        for item in ordered:
+            lv = item["level"]
+            if lv not in best_level:
+                best_level[lv] = item
+            else:
+                rest.append(item)
+        ordered = list(best_level.values()) + rest
+    for item in ordered:
         key = (item["level"], item["code"])
         if key in seen:
             continue

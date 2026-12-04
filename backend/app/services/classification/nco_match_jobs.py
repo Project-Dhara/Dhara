@@ -239,6 +239,8 @@ def enqueue_or_attach(
     context: Optional[Dict[str, Any]] = None,
     llm: Optional[Dict[str, Any]] = None,
     standard_id: Any = None,
+    standard_version: Any = None,
+    content_hash: Any = None,
     llm_on: bool = False,
 ) -> dict:
     """Create or attach to an active/recent job. Returns public payload + attach_token."""
@@ -255,10 +257,12 @@ def enqueue_or_attach(
         llm_on=llm_on,
     )
     request = {
-            "values": list(values),
-            "context": context,
-            "llm": llm or {},
+        "values": list(values),
+        "context": context,
+        "llm": llm or {},
         "standard_id": standard_id,
+        "standard_version": standard_version,
+        "content_hash": content_hash,
         "alias_counter": alias_counter,
     }
 

@@ -1,0 +1,14 @@
+Section_Code,Section_Title,Division_Code,Division_Title,Group_Code,Group_Title,Class_Code,Class_Title,Subclass_Code,Subclass_Title
+A,Agriculture forestry and fishing,01,Crop and animal production,011,Growing of non-perennial crops,0111,Growing of cereals,01111,Growing of wheat
+A,Agriculture forestry and fishing,01,Crop and animal production,011,Growing of non-perennial crops,0111,Growing of cereals,01112,Growing of rice
+A,Agriculture forestry and fishing,01,Crop and animal production,011,Growing of non-perennial crops,0112,Growing of vegetables,01121,Growing of tomatoes
+A,Agriculture forestry and fishing,02,Forestry and logging,021,Silviculture,0210,Silviculture and other forestry,02100,Silviculture
+B,Mining and quarrying,05,Mining of coal,051,Mining of hard coal,0510,Mining of hard coal,05101,Underground mining of hard coal
+B,Mining and quarrying,05,Mining of coal,051,Mining of hard coal,0510,Mining of hard coal,05102,Open cast mining of hard coal
+C,Manufacturing,10,Manufacture of food products,101,Processing of meat,1010,Processing and preserving of meat,10101,Processing of meat
+C,Manufacturing,10,Manufacture of food products,107,Manufacture of bakery products,1071,Manufacture of bread,10711,Manufacture of bread
+C,Manufacturing,10,Manufacture of food products,107,Manufacture of bakery products,1071,Manufacture of bread,10712,Manufacture of biscuits
+C,Manufacturing,13,Manufacture of textiles,131,Spinning weaving,1311,Preparation and spinning of textile fibres,13111,Cotton spinning
+C,Manufacturing,13,Manufacture of textiles,139,Manufacture of other textiles,1399,Manufacture of other textiles n.e.c.,13999,Other textiles n.e.c.
+G,Wholesale and retail trade,45,Wholesale and retail trade of motor vehicles,451,Sale of motor vehicles,4510,Sale of motor vehicles,45101,Sale of cars
+G,Wholesale and retail trade,47,Retail trade,471,Retail sale in non-specialised stores,4711,Retail sale in non-specialised stores with food,47111,Grocery retail

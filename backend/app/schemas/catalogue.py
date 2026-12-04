@@ -65,6 +65,9 @@ class MatchOccupationsRequest(BaseModel):
 
     values: List[Any] = Field(default_factory=list)
     context: Optional[Dict[str, Any]] = None
+    # Optional suggestion-source pin; omitted → is_selected fallback.
+    standard_id: Optional[int] = None
+    standard_version: Optional[int] = None
 
 
 class MatchLgdRequest(BaseModel):
@@ -94,6 +97,21 @@ class ClassificationColumnUpdateRequest(BaseModel):
     expand_aliases: bool = True
     # When true, drop column_name(s) from stored classifications (Classify skip).
     remove: bool = False
+    # Phase 3+ provenance (snapped at Confirm).
+    confirmedClassificationStandardId: Optional[int] = None
+    confirmedClassificationStandardVersion: Optional[int] = None
+    confirmedHeaderCode: Optional[str] = None
+    confirmedHeaderDefinition: Optional[str] = None
+    suggestionSourceStandardId: Optional[int] = None
+    columnId: Optional[str] = None
+
+
+class ConfirmationLogRequest(BaseModel):
+    """POST /api/catalogue/confirmation-log."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    entries: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class GroupsDownloadRequest(BaseModel):

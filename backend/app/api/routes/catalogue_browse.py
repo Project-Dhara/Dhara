@@ -249,6 +249,19 @@ async def update_classification_column(
     if codes is None or (not column_name and not column_names):
         raise HTTPException(400, "column_name (or column_names) and codes are required")
 
+    provenance = {
+        k: getattr(body, k)
+        for k in (
+            "confirmedClassificationStandardId",
+            "confirmedClassificationStandardVersion",
+            "confirmedHeaderCode",
+            "confirmedHeaderDefinition",
+            "suggestionSourceStandardId",
+            "columnId",
+        )
+        if getattr(body, k, None) is not None
+    } or None
+
     def _run():
         with session_scope() as session:
             return update_metadata_group_classification_column(
@@ -258,6 +271,7 @@ async def update_classification_column(
                 codes,
                 column_names=column_names,
                 expand_aliases=body.expand_aliases,
+                provenance=provenance,
             )
 
     ok = await asyncio.to_thread(_run)

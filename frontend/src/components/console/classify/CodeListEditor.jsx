@@ -41,15 +41,24 @@ export default function CodeListEditor({
   onSuggestLgd,
   onPickLgdCandidate,
   onConfirmNcoPicks,
+  onConfirmAllExact,
   onNcoPreviewClose,
   onCodeFieldChange,
   onSave,
   highlightIncomplete = false,
   ncoNeedsStandard = false,
   onGoNcoSettings,
+  confirmOnly = false,
+  sourceLabel = null,
+  classificationLabel = null,
+  onClearClassification,
+  onUndoClear,
+  canUndoClear = false,
+  allowCodeSuggest = false,
+  suggestButtonLabel = null,
 }) {
-  const occupation = isOccupationColumn(column.name)
-  const geography = !skipped && columnOffersLgdSuggest(column.name, codes)
+  const occupation = isOccupationColumn(column.name) || allowCodeSuggest
+  const geography = !skipped && !allowCodeSuggest && columnOffersLgdSuggest(column.name, codes)
   const panelKey = `${column._metadataId || ''}:${column.name}`
   const [previewOpen, setPreviewOpen] = useState(false)
   const wasNcoLoading = useRef(false)
@@ -133,8 +142,33 @@ export default function CodeListEditor({
             {fillAiError ? ` · ${fillAiError}` : ''}
             {highlightIncomplete && !skipped ? ' · empty fields highlighted' : ''}
           </div>
+          {(sourceLabel || classificationLabel) && (
+            <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11.5px] text-ink-soft">
+              {sourceLabel ? <span>Source: {sourceLabel}</span> : null}
+              {classificationLabel ? <span>Classification: {classificationLabel}</span> : null}
+            </div>
+          )}
         </div>
         <div className="flex flex-none flex-wrap items-center justify-end gap-2">
+          {!skipped && onClearClassification && (
+            <button
+              type="button"
+              className="h-8 rounded-md border border-line bg-white px-3 text-[12.5px] font-semibold text-ink-soft transition-colors hover:border-teal/40 hover:text-teal-deep"
+              onClick={onClearClassification}
+              title="Clear confirmed codes for this column (recoverable)"
+            >
+              Clear codes
+            </button>
+          )}
+          {canUndoClear && onUndoClear && (
+            <button
+              type="button"
+              className="h-8 rounded-md border border-line bg-white px-3 text-[12.5px] font-semibold text-ink-soft transition-colors hover:border-teal/40 hover:text-teal-deep"
+              onClick={onUndoClear}
+            >
+              Undo clear
+            </button>
+          )}
           {skipped ? (
             <button
               type="button"
@@ -163,13 +197,13 @@ export default function CodeListEditor({
                 disabled={ncoLoading || codes.length === 0}
                 onClick={onSuggestNco}
               >
-                {ncoLoading ? 'Matching…' : 'Suggest NCO codes'}
+                {ncoLoading ? 'Matching…' : (suggestButtonLabel || 'Suggest NCO codes')}
               </button>
               <button
                 type="button"
                 className="h-8 rounded-md border border-line bg-white px-2.5 text-[12px] font-semibold text-ink-soft transition-colors hover:border-teal/40 hover:text-teal-deep disabled:cursor-default disabled:opacity-45"
                 disabled={!canPreview}
-                title={canPreview ? 'Show suggestion results' : 'Run Suggest NCO codes first'}
+                title={canPreview ? 'Show suggestion results' : 'Run Suggest first'}
                 onClick={openPreview}
               >
                 Show results
@@ -360,8 +394,14 @@ export default function CodeListEditor({
             onNcoPreviewClose?.()
             onConfirmNcoPicks?.(picks)
           }}
+          onConfirmAllExact={() => {
+            closePreview()
+            onNcoPreviewClose?.()
+            onConfirmAllExact?.()
+          }}
           onStopWaiting={onStopWaitingNco}
           showStopWaiting={Boolean(ncoLoading && onStopWaitingNco)}
+          confirmOnly={confirmOnly}
         />
       )}
       {geography && (

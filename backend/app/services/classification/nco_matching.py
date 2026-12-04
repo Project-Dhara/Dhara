@@ -325,9 +325,7 @@ def _finalize(result, score=None, used_embeddings=False, source="retrieval"):
 
 
 def _alias_result(alias_row, conn=None):
-    level = alias_row.get("level") or "division"
-    if level == "group":
-        level = "subdivision"
+    level = (alias_row.get("level") or "division").lower()
     code = str(alias_row.get("code") or "").strip()
     title = str(alias_row.get("title") or "").strip()
     if not title and conn is not None:
@@ -339,8 +337,8 @@ def _alias_result(alias_row, conn=None):
         "title": title,
         "family_code": None,
         "family_title": None,
-        "group_code": None,
-        "group_title": None,
+        "group_code": code if level == "group" else None,
+        "group_title": title if level == "group" else None,
         "subdivision_code": code if level == "subdivision" else None,
         "subdivision_title": title if level == "subdivision" else None,
         "division_code": code if level == "division" else None,
@@ -367,7 +365,7 @@ def _alias_result(alias_row, conn=None):
 
 
 def _attach_hierarchy(result, conn, code):
-    """Fill division, subdivision, and family from the registry when a code is known."""
+    """Fill division, subdivision, group, and family from the registry when a code is known."""
     if conn is None or not code:
         return
     rows = _load_all_codes(conn)
@@ -375,6 +373,7 @@ def _attach_hierarchy(result, conn, code):
     field = {
         "occupation": "nco_code",
         "family": "family_code",
+        "group": "group_code",
         "subdivision": "subdivision_code",
         "division": "division_code",
     }.get(level, "nco_code")
@@ -382,7 +381,7 @@ def _attach_hierarchy(result, conn, code):
     if row is None:
         return
     keys = ["division_code", "division_title"]
-    if level in ("subdivision", "family", "occupation"):
+    if level in ("subdivision", "group", "family", "occupation"):
         keys += ["subdivision_code", "subdivision_title", "group_code", "group_title"]
     if level in ("family", "occupation"):
         keys += ["family_code", "family_title"]
@@ -398,11 +397,10 @@ def _title_for_code(conn, code: str, level: str) -> Optional[str]:
         return None
     rows = _load_all_codes(conn)
     level = (level or "division").lower()
-    if level == "group":
-        level = "subdivision"
     field = {
         "division": ("division_code", "division_title"),
         "subdivision": ("subdivision_code", "subdivision_title"),
+        "group": ("group_code", "group_title"),
         "family": ("family_code", "family_title"),
         "occupation": ("nco_code", "occupation_title"),
     }.get(level)
@@ -418,6 +416,11 @@ def _title_for_code(conn, code: str, level: str) -> Optional[str]:
 
 
 def _lookup_alias(conn, occupation_text):
+    """Look up a steward/enrichment alias, or None when aliases are disabled (Phase 1)."""
+    from app.services.classification.taxonomy_flags import classification_aliases_enabled
+
+    if not classification_aliases_enabled():
+        return None
     if conn is None:
         return None
     try:
@@ -443,13 +446,12 @@ def _registry_row_for(conn, level, code):
     """Return one registry row that owns this hierarchy node, or None."""
     code = str(code or "").strip()
     level = (level or "occupation").lower()
-    if level == "group":
-        level = "subdivision"
     if not code:
         return None
     field = {
         "division": "division_code",
         "subdivision": "subdivision_code",
+        "group": "group_code",
         "family": "family_code",
         "occupation": "nco_code",
     }.get(level)
@@ -466,6 +468,7 @@ def validate_and_rebuild_hierarchy(result, conn=None):
 
     Prefix checks are diagnostics only. Authoritative parent links come from
     ``nco_2015_codes``. On failure: demote to needs_review, clear auto_fill.
+    Group codes keep ``level=group`` (never remapped to subdivision).
     """
     if not result or not isinstance(result, dict):
         return result
@@ -475,10 +478,6 @@ def validate_and_rebuild_hierarchy(result, conn=None):
     if not code:
         return result
     level = (result.get("level") or "occupation").lower()
-    if level == "group":
-        level = "subdivision"
-        result = dict(result)
-        result["level"] = level
 
     row = _registry_row_for(conn, level, code) if conn is not None else None
     if row is None and conn is not None:
@@ -495,9 +494,10 @@ def validate_and_rebuild_hierarchy(result, conn=None):
 
     if row is not None:
         out = dict(result)
+        out["level"] = level
         out["division_code"] = row.get("division_code")
         out["division_title"] = row.get("division_title")
-        if level in ("subdivision", "family", "occupation"):
+        if level in ("subdivision", "group", "family", "occupation"):
             out["subdivision_code"] = row.get("subdivision_code")
             out["subdivision_title"] = row.get("subdivision_title")
             out["group_code"] = row.get("group_code")
@@ -512,6 +512,8 @@ def validate_and_rebuild_hierarchy(result, conn=None):
             out["title"] = row.get("occupation_title") or out.get("title")
         elif level == "family":
             out["title"] = row.get("family_title") or out.get("title")
+        elif level == "group":
+            out["title"] = row.get("group_title") or out.get("title")
         elif level == "subdivision":
             out["title"] = row.get("subdivision_title") or out.get("title")
         elif level == "division":
@@ -598,9 +600,7 @@ def _llm_confirm(extractor, occupation_text, result, conn=None):
     if code not in allowed:
         return result
     picked = allowed[code]
-    level = picked.get("level") or result.get("level") or "occupation"
-    if level == "group":
-        level = "subdivision"
+    level = (picked.get("level") or result.get("level") or "occupation").lower()
     rebuilt = {
         "level": level,
         "code": code,
@@ -608,10 +608,10 @@ def _llm_confirm(extractor, occupation_text, result, conn=None):
         "nco_code": code if level == "occupation" else None,
         "occupation_code": code if level == "occupation" else None,
         "occupation_title": picked.get("title") if level == "occupation" else None,
-        "family_code": picked.get("family_code"),
-        "group_code": picked.get("group_code"),
-        "subdivision_code": picked.get("subdivision_code"),
-        "division_code": picked.get("division_code"),
+        "family_code": picked.get("family_code") or (code if level == "family" else None),
+        "group_code": picked.get("group_code") or (code if level == "group" else None),
+        "subdivision_code": picked.get("subdivision_code") or (code if level == "subdivision" else None),
+        "division_code": picked.get("division_code") or (code if level == "division" else None),
         "score": result.get("score"),
         "confidence_score": result.get("confidence_score"),
         "confidence": "medium",
@@ -701,8 +701,6 @@ def _crosswalk_result(label, rows, conn=None):
     seen = set()
     for row in rows:
         level = (row.get("target_level") or "division").lower()
-        if level == "group":
-            level = "subdivision"
         code = str(row.get("target_code") or "").strip()
         if not code and mapping_type != "not_an_occupation":
             continue
@@ -720,8 +718,8 @@ def _crosswalk_result(label, rows, conn=None):
             "occupation_title": title if level == "occupation" else None,
             "family_code": code if level == "family" else None,
             "family_title": title if level == "family" else None,
-            "group_code": None,
-            "group_title": None,
+            "group_code": code if level == "group" else None,
+            "group_title": title if level == "group" else None,
             "subdivision_code": code if level == "subdivision" else None,
             "subdivision_title": title if level == "subdivision" else None,
             "division_code": code if level == "division" else None,
@@ -787,6 +785,11 @@ def _crosswalk_result(label, rows, conn=None):
     level = primary["level"]
     code = primary["code"]
     title = primary["title"]
+    from app.services.classification.taxonomy_flags import generic_taxonomy_enabled
+
+    # Phase 4: crosswalk is a pinned labelled candidate requiring Confirm
+    # (no silent assign when generic taxonomy is on).
+    confirm_only = generic_taxonomy_enabled()
     result = {
         "level": level,
         "code": code,
@@ -796,8 +799,8 @@ def _crosswalk_result(label, rows, conn=None):
         "occupation_title": title if level == "occupation" else None,
         "family_code": primary.get("family_code") or (code if level == "family" else None),
         "family_title": primary.get("family_title") or (title if level == "family" else None),
-        "group_code": primary.get("group_code"),
-        "group_title": primary.get("group_title"),
+        "group_code": primary.get("group_code") or (code if level == "group" else None),
+        "group_title": primary.get("group_title") or (title if level == "group" else None),
         "subdivision_code": primary.get("subdivision_code") or (code if level == "subdivision" else None),
         "subdivision_title": primary.get("subdivision_title") or (title if level == "subdivision" else None),
         "division_code": primary.get("division_code") or (code if level == "division" else None),
@@ -805,18 +808,23 @@ def _crosswalk_result(label, rows, conn=None):
         "score": 1.0,
         "confidence_score": 1.0,
         "confidence": "high",
-        "auto_fill": True,
-        "needs_manual_review": False,
+        "auto_fill": False if confirm_only else True,
+        "needs_manual_review": True if confirm_only else False,
         "source": "seed",
         "status": "seed_match",
         "matching_method": ["seed_crosswalk"],
-        "reason": primary.get("reason") or "Matched via curated legacy crosswalk seed.",
+        "reason": (
+            "Pinned legacy crosswalk candidate — confirm to assign."
+            if confirm_only
+            else (primary.get("reason") or "Matched via curated legacy crosswalk seed.")
+        ),
         "normalized_value": raw_norm,
         "source_value": label,
         "alternatives": [],
         "candidates": candidates,
         "ambiguous": False,
         "needs_llm": False,
+        "pinned_crosswalk": True if confirm_only else False,
     }
     return validate_and_rebuild_hierarchy(result, conn=conn)
 
@@ -890,7 +898,12 @@ def match_occupations(conn, occupation_texts, extractor=None, shortlist_size=16,
                 continue
         if rows is None:
             rows = _load_all_codes(conn)
-            aliases = load_enrichment_aliases(conn) if rows else []
+            from app.services.classification.taxonomy_flags import classification_aliases_enabled
+            aliases = (
+                load_enrichment_aliases(conn)
+                if rows and classification_aliases_enabled()
+                else []
+            )
             index = get_index(rows, extra_aliases=aliases) if rows else None
         if not index:
             results[text] = None
@@ -914,6 +927,8 @@ def match_occupations(conn, occupation_texts, extractor=None, shortlist_size=16,
             results[text] = _llm_confirm(extractor, str(text), ranked, conn=conn)
         else:
             results[text] = ranked
-    return results
+    from app.services.classification.confirm_only import enrich_matches
+
+    return enrich_matches(results)
 
 

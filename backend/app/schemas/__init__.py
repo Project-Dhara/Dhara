@@ -7,6 +7,7 @@ identical to the JSON the frontend already sends and expects.
 from app.schemas.auth import AuthResponse, LoginRequest, MeResponse, SignupRequest
 from app.schemas.catalogue import (
     ClassificationColumnUpdateRequest,
+    ConfirmationLogRequest,
     FillDefinitionsRequest,
     FillGroupMetadataRequest,
     MatchOccupationsRequest,
@@ -47,6 +48,7 @@ __all__ = [
     "LlmKeySaveRequest",
     "LlmKeyStatusResponse",
     "ClassificationColumnUpdateRequest",
+    "ConfirmationLogRequest",
     "FillDefinitionsRequest",
     "FillGroupMetadataRequest",
     "MatchOccupationsRequest",

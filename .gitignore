@@ -32,11 +32,19 @@ backend/.env
 backend/venv/
 frontend/.env
 
-# Desktop installer output (repo root installers/) — commit *.exe + *.blockmap only; use Git LFS for .exe
+# Desktop installer output — local builds only; do not push binaries
+installers/*
+!installers/README.md
 installers/win-unpacked/
 installers/builder-debug.yml
 installers/builder-effective-config.yaml
 installers/.icon-ico/
+releases/*.exe
+releases/*.exe.blockmap
+releases/*.msi
+releases/*.dmg
+releases/*.AppImage
+releases/*.blockmap
 
 # Cursor IDE (local plans — not project source)
 .cursor/plans/
@@ -89,17 +97,3 @@ backend/pdf_pipeline_test_report.json
 
 # Testing files
 .venv312
-releases/DharaSetup-0.1.0-x64.exe
-releases/DharaSetup-0.1.0-x64.exe.blockmap
-releases/DharaSetup-0.1.1-x64.exe
-releases/DharaSetup-0.1.1-x64.exe.blockmap
-releases/DharaSetup-0.1.2-x64.exe
-releases/DharaSetup-0.1.2-x64.exe.blockmap
-releases/DharaSetup-0.1.3-x64.exe
-releases/DharaSetup-0.1.3-x64.exe.blockmap
-releases/DharaSetup-0.1.4-x64.exe
-releases/DharaSetup-0.1.4-x64.exe.blockmap
-releases/DharaSetup-0.1.5-x64.exe
-releases/DharaSetup-0.1.5-x64.exe.blockmap
-releases/DharaSetup-0.1.6-x64.exe
-releases/DharaSetup-0.1.6-x64.exe.blockmap

@@ -90,6 +90,8 @@ class Settings:
     mcp_http_auth: str
     mcp_auth_token: str
     dhara_llm_provider: str | None
+    # Generic taxonomy phased rollout (default off). See taxonomy_flags.py.
+    generic_taxonomy: bool
 
 
 @lru_cache(maxsize=1)
@@ -134,6 +136,7 @@ def get_settings() -> Settings:
         dhara_llm_provider=(
             (os.environ.get("DHARA_LLM_PROVIDER") or "").strip().lower() or None
         ),
+        generic_taxonomy=_env_bool("DHARA_GENERIC_TAXONOMY", False),
     )
 
 

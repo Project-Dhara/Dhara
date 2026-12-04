@@ -57,6 +57,8 @@ services:
       # NCO local embeddings (also readable from backend/.env).
       NCO_EMBEDDING_MODEL: ${NCO_EMBEDDING_MODEL:-google/embeddinggemma-300m}
       HF_TOKEN: ${HF_TOKEN:-}
+      # Generic taxonomy: convert-spec upload + Confirm-only matching (local test).
+      DHARA_GENERIC_TAXONOMY: ${DHARA_GENERIC_TAXONOMY:-1}
     env_file:
       - path: backend/.env
         required: false
@@ -115,6 +117,7 @@ services:
       DHARA_WORKER_POLL_SECONDS: "1.5"
       NCO_EMBEDDING_MODEL: ${NCO_EMBEDDING_MODEL:-google/embeddinggemma-300m}
       HF_TOKEN: ${HF_TOKEN:-}
+      DHARA_GENERIC_TAXONOMY: ${DHARA_GENERIC_TAXONOMY:-1}
     env_file:
       - path: backend/.env
         required: false

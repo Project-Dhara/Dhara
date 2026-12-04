@@ -44,6 +44,7 @@ from app.services.classification.nco_aliases import (
 from app.services.datasets.datasets import push_to_catalogue
 from app.services.grouping.matching import match_tables_to_metadata
 from app.services.standards.classification_standards import (
+    create_generic_standard as create_generic_classification_standard,
     create_standard as create_classification_standard,
     delete_standard as delete_classification_standard,
     ensure_bundled_nco_standard as ensure_bundled_classification_standard,
@@ -69,6 +70,7 @@ from app.services.ingestion.wizard.sql_extract import extract_tables_from_sql
 from app.services.ingestion.wizard.table_export import table_to_excel_bytes
 from app.services.metadata.table_id_title import _catalogue_table_title, _validate_tables
 from app.schemas.catalogue import (
+    ConfirmationLogRequest,
     FillDefinitionsRequest,
     MatchLgdRequest,
     MatchOccupationsRequest,
@@ -170,7 +172,33 @@ async def get_classification_standards(user_email: str = Depends(require_user_em
     standards = await asyncio.to_thread(_run)
     # Read-only bundled code lists (LGD). Kept out of ``standards`` so NCO selection is unaffected.
     reference_standards = await asyncio.to_thread(list_reference_standards)
-    return {"standards": standards, "reference_standards": reference_standards}
+    from app.services.classification.taxonomy_flags import classification_flags_payload
+
+    return {
+        "standards": standards,
+        "reference_standards": reference_standards,
+        "flags": classification_flags_payload(),
+    }
+
+
+@router.post("/api/catalogue/classification-standards/preview")
+async def preview_classification_standard(
+    file: UploadFile = File(...),
+    user_email: str = Depends(require_user_email),
+):
+    """Preview CSV columns for convert-spec mapping (flag on only)."""
+    from app.services.classification.taxonomy_flags import generic_taxonomy_enabled
+    from app.services.standards.generic_csv import preview_concordance_csv
+
+    if not generic_taxonomy_enabled():
+        raise HTTPException(409, "Generic taxonomy preview requires DHARA_GENERIC_TAXONOMY=1")
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(400, "Empty file")
+    try:
+        return await asyncio.to_thread(preview_concordance_csv, raw)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 @router.post("/api/catalogue/classification-standards")
@@ -179,23 +207,54 @@ async def upload_classification_standard(
     file: UploadFile = File(...),
     description: str = Form(""),
     select: str = Form("true"),
+    taxonomy_mapping: str = Form(""),
     user_email: str = Depends(require_user_email),
 ):
-    """Upload a classification CSV, name it, and optionally select it for Classify."""
+    """Upload a classification CSV, name it, and optionally select it for Classify.
+
+    When ``taxonomy_mapping`` is a JSON array of ordered levels (flag on), creates
+    a generic convert-spec standard. Otherwise requires NCO column layout.
+    """
+    import json as _json
+
+    from app.services.classification.taxonomy_flags import generic_taxonomy_enabled
+
     raw = await file.read()
     if not raw:
         raise HTTPException(400, "Empty file")
     fname = file.filename or "classification.csv"
     if not fname.lower().endswith(".csv"):
-        raise HTTPException(400, "Upload a .csv file in the NCO column layout")
-    # Side-effect only: keep the original CSV under data/csv_uploads/.
+        raise HTTPException(400, "Upload a .csv file")
     archive_upload_bytes(fname, raw)
     do_select = str(select).strip().lower() not in ("0", "false", "no")
 
+    mapping = None
+    if (taxonomy_mapping or "").strip():
+        try:
+            mapping = _json.loads(taxonomy_mapping)
+        except Exception as e:
+            raise HTTPException(400, f"taxonomy_mapping must be JSON: {e}") from e
+        if not isinstance(mapping, list) or not mapping:
+            raise HTTPException(400, "taxonomy_mapping must be a non-empty JSON array")
+
     def _run():
         with session_scope() as session:
+            conn = dbapi_connection(session)
+            if mapping is not None:
+                if not generic_taxonomy_enabled():
+                    raise ValueError("Generic taxonomy upload requires DHARA_GENERIC_TAXONOMY=1")
+                return create_generic_classification_standard(
+                    conn,
+                    name=name,
+                    csv_bytes=raw,
+                    mapping=mapping,
+                    original_filename=fname,
+                    description=description or None,
+                    uploaded_by=user_email,
+                    select=do_select,
+                )
             return create_classification_standard(
-                dbapi_connection(session),
+                conn,
                 name=name,
                 csv_bytes=raw,
                 original_filename=fname,
@@ -277,12 +336,35 @@ async def match_nco(
         if s and s not in unique:
             unique.append(s)
     context = data.get("context") if isinstance(data.get("context"), dict) else None
+    # Optional suggestion-source pin; validate or fall back to is_selected.
+    req_standard_id = data.get("standard_id")
+    req_standard_version = data.get("standard_version")
     # DHARA_NCO_LLM defaults off: local retrieval only; chat never auto-fills.
     nco_llm_on = (os.environ.get("DHARA_NCO_LLM") or "off").strip().lower() in (
         "1", "true", "yes", "on",
     )
     extractor = _extractor_for(request, user_email, db=db) if nco_llm_on else None
     desktop = (os.environ.get("DHARA_DESKTOP") or "").strip() in ("1", "true", "yes")
+
+    def _resolve_standard_pin():
+        from app.services.classification.taxonomy_versions import resolve_standard_id
+
+        with session_scope() as session:
+            return resolve_standard_id(
+                dbapi_connection(session),
+                int(req_standard_id) if req_standard_id is not None else None,
+            )
+
+    try:
+        pinned = await asyncio.to_thread(_resolve_standard_pin)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    standard_id = pinned["id"] if pinned else None
+    standard_version = (
+        int(req_standard_version)
+        if req_standard_version is not None
+        else (int(pinned["current_version"]) if pinned and pinned.get("current_version") else 1)
+    )
 
     if desktop:
         from app.api.dependencies import resolve_llm_credentials
@@ -302,15 +384,6 @@ async def match_nco(
                 "model": creds.model,
             }
 
-        from sqlalchemy import text as sa_text
-
-        standard_row = db.execute(
-            sa_text(
-                "SELECT id FROM classification_standards WHERE is_selected = TRUE LIMIT 1"
-            )
-        ).fetchone()
-        standard_id = standard_row[0] if standard_row else None
-
         try:
             maintenance(db)
             payload = enqueue_or_attach(
@@ -320,6 +393,8 @@ async def match_nco(
                 context=context,
                 llm=llm,
                 standard_id=standard_id,
+                standard_version=standard_version,
+                content_hash=pinned.get("content_hash") if pinned else None,
                 llm_on=nco_llm_on,
             )
         except Exception as e:
@@ -333,23 +408,31 @@ async def match_nco(
         return payload
 
     def _run():
+        from app.services.classification.match_dispatch import match_classification_values
+
         with session_scope() as session:
-            ensure_classification_standard_loaded(dbapi_connection(session))
-            matches = _nco.match_occupations(
-                dbapi_connection(session),
+            conn = dbapi_connection(session)
+            ensure_classification_standard_loaded(conn)
+            matches, meta = match_classification_values(
+                conn,
                 unique,
                 extractor=extractor,
                 context=context,
+                standard_id=standard_id,
+                standard_version=standard_version,
             )
             status = retrieval_status()
-            return matches, status
+            return matches, status, meta
 
-    matches, status = await asyncio.to_thread(_run)
+    matches, status, meta = await asyncio.to_thread(_run)
     return {
         "matches": matches,
         "llm_used": bool(extractor is not None and not getattr(extractor, "skip_llm", True)),
         "retrieval_mode": status.get("retrieval_mode") or "keyword-only",
         "retrieval_reason": status.get("retrieval_reason") or "",
+        "standard_id": meta.get("standard_id") or standard_id,
+        "standard_version": meta.get("standard_version") or standard_version,
+        "profile": meta.get("profile"),
     }
 
 
@@ -424,6 +507,78 @@ async def match_lgd(
     return {"matches": matches, "llm_used": False}
 
 
+@router.post("/api/catalogue/confirmation-log")
+async def write_confirmation_log(
+    body: ConfirmationLogRequest,
+    user_email: str = Depends(require_user_email),
+):
+    """Append steward Confirm events (Phase 5). No-op-safe if migration absent."""
+    entries = body.entries if hasattr(body, "entries") else []
+    if not isinstance(entries, list) or not entries:
+        return {"saved": 0}
+
+    def _run():
+        saved = 0
+        with session_scope() as session:
+            conn = dbapi_connection(session)
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT 1 FROM information_schema.tables
+                     WHERE table_name = 'classification_confirmation_log'
+                    """
+                )
+                if not cur.fetchone():
+                    return 0
+                for e in entries:
+                    if not isinstance(e, dict):
+                        continue
+                    cur.execute(
+                        """
+                        INSERT INTO classification_confirmation_log (
+                            metadata_id, column_id, column_name, source_value,
+                            standard_id, standard_version, chosen_code, chosen_level,
+                            chosen_title, rank, score, user_email
+                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                        """,
+                        (
+                            e.get("metadata_id"),
+                            e.get("column_id"),
+                            e.get("column_name"),
+                            e.get("source_value"),
+                            e.get("standard_id"),
+                            e.get("standard_version"),
+                            e.get("chosen_code"),
+                            e.get("chosen_level"),
+                            e.get("chosen_title"),
+                            e.get("rank"),
+                            e.get("score"),
+                            user_email,
+                        ),
+                    )
+                    saved += 1
+            conn.commit()
+        return saved
+
+    n = await asyncio.to_thread(_run)
+    return {"saved": n}
+
+
+@router.post("/api/catalogue/provenance/backfill")
+async def backfill_classification_provenance(
+    user_email: str = Depends(require_user_email),
+):
+    """Phase 3 upgrade: stamp bundled NCO provenance on confirmed columns."""
+
+    def _run():
+        with session_scope() as session:
+            from app.services.classification.provenance import backfill_conn
+
+            return backfill_conn(dbapi_connection(session))
+
+    return await asyncio.to_thread(_run)
+
+
 @router.post("/api/catalogue/nco-aliases")
 async def save_nco_aliases(
     body: NcoAliasesRequest,
@@ -431,11 +586,23 @@ async def save_nco_aliases(
 ):
     """Learn occupation → NCO mappings from steward Verify in Classify.
 
-    Never silently overwrites a different existing code; conflicts are returned.
+    Disabled when generic taxonomy is on (unless ``DHARA_NCO_ALIASES=1``).
+    Only steward-verified items are accepted — never llm / nco_pipeline rows.
+    Returns 409 when aliases are disabled so callers cannot treat a no-op as saved.
     """
+    from app.services.classification.taxonomy_flags import classification_aliases_enabled
+
     aliases = body.aliases
     if not isinstance(aliases, list):
         raise HTTPException(400, "aliases must be a list")
+    if not classification_aliases_enabled():
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Classification aliases are disabled for this deployment.",
+                "aliases_disabled": True,
+            },
+        )
 
     def _run():
         with session_scope() as session:

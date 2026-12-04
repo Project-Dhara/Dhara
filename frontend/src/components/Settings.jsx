@@ -608,6 +608,10 @@ export default function Settings({
   const [addingStandard, setAddingStandard] = useState(false)
   const [pendingFile, setPendingFile] = useState(null)
   const [pendingName, setPendingName] = useState('')
+  const [genericTaxonomyEnabled, setGenericTaxonomyEnabled] = useState(false)
+  const [previewInfo, setPreviewInfo] = useState(null)
+  const [levelMapping, setLevelMapping] = useState([])
+  const [previewBusy, setPreviewBusy] = useState(false)
   const [activeTab, setActiveTab] = useState(
     () => (VALID_TABS.has(initialTab) ? initialTab : 'dataset'),
   )
@@ -677,6 +681,7 @@ export default function Settings({
       if (!res.ok) throw new Error(data.detail || 'Failed to load classification standards')
       setStandards(Array.isArray(data.standards) ? data.standards : [])
       setReferenceStandards(Array.isArray(data.reference_standards) ? data.reference_standards : [])
+      setGenericTaxonomyEnabled(Boolean(data?.flags?.generic_taxonomy))
     } catch (err) {
       setStandardsError(err.message || 'Failed to load classification standards')
     } finally {
@@ -706,6 +711,41 @@ export default function Settings({
     setPendingFile(null)
     setPendingName('')
     setAddingStandard(false)
+    setPreviewInfo(null)
+    setLevelMapping([])
+  }
+
+  const runPreview = async (file) => {
+    if (!file || !genericTaxonomyEnabled) return
+    setPreviewBusy(true)
+    setStandardsError('')
+    try {
+      const fd = new FormData()
+      fd.append('file', file)
+      const res = await fetch(
+        '/api/catalogue/classification-standards/preview',
+        withAuthHeaders({ method: 'POST', body: fd }),
+      )
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : 'Preview failed')
+      }
+      setPreviewInfo(data)
+      const pairs = Array.isArray(data.suggested_pairs) ? data.suggested_pairs : []
+      setLevelMapping(
+        pairs.map((p) => ({
+          label: p.label || 'Level',
+          code_column: p.code_column || '',
+          title_column: p.title_column || '',
+        })),
+      )
+    } catch (err) {
+      setPreviewInfo(null)
+      setLevelMapping([])
+      setStandardsError(err.message || 'Preview failed')
+    } finally {
+      setPreviewBusy(false)
+    }
   }
 
   const saveClassificationStandard = async () => {
@@ -717,6 +757,23 @@ export default function Settings({
       fd.append('name', pendingName.trim())
       fd.append('file', pendingFile)
       fd.append('select', 'true')
+      // With generic taxonomy on, always use convert-spec — never fall through to the
+      // NCO-layout parser (that produces the "missing NCO_2015_Code" error for NIC CSVs).
+      if (genericTaxonomyEnabled) {
+        const mapping = levelMapping
+          .filter((m) => m.code_column && m.title_column)
+          .map((m) => ({
+            label: (m.label || '').trim() || 'Level',
+            code_column: m.code_column,
+            title_column: m.title_column,
+          }))
+        if (mapping.length === 0) {
+          throw new Error(
+            'Map at least one hierarchy level (code + title columns), leaf last, before saving.',
+          )
+        }
+        fd.append('taxonomy_mapping', JSON.stringify(mapping))
+      }
       const res = await fetch('/api/catalogue/classification-standards', withAuthHeaders({ method: 'POST', body: fd }))
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Upload failed')
@@ -1114,6 +1171,9 @@ export default function Settings({
             <div className="-mt-2.5 text-sm text-ink-soft">
               NCO 2015 and LGD codes are pre-configured from the backend. You can upload more
               CSVs and select which standard Classify should use for suggestions.
+              {genericTaxonomyEnabled
+                ? ' Generic taxonomy is on — map CSV columns to ordered levels (leaf last) after upload.'
+                : ''}
             </div>
 
             <div className="flex flex-col overflow-hidden rounded-lg border border-line bg-white">
@@ -1153,6 +1213,9 @@ export default function Settings({
                       <div className="text-[13px] text-ink-soft">
                         {selected ? 'Selected for classification. ' : 'Click the check to use this for classification. '}
                         {(s.row_count ?? 0).toLocaleString()} codes
+                        {s.taxonomy_spec?.profile === 'generic' || s.taxonomy_spec?.levels
+                          ? ` · ${(s.taxonomy_spec.levels || []).length} levels`
+                          : ''}
                         {s.uploaded_by !== 'system' && s.original_filename
                           ? ` · ${s.original_filename}`
                           : ''}
@@ -1223,13 +1286,90 @@ export default function Settings({
                     label="Drop your file here"
                     hint="CSV — drag and drop or browse"
                     selectedName={pendingFile?.name}
-                    loading={standardsBusy}
+                    loading={standardsBusy || previewBusy}
                     onUpload={(file) => {
                       setPendingFile(file)
                       setPendingName((prev) => prev.trim() || defaultNameFromFile(file))
+                      runPreview(file)
                     }}
                   />
                 </div>
+                {genericTaxonomyEnabled && pendingFile && (
+                  <div className="flex flex-col gap-2 rounded-md border border-line bg-[#faf8f4] px-3 py-2.5">
+                    <div className="text-[12.5px] font-semibold text-ink">
+                      Map hierarchy levels (shallow → deep; last row is the leaf)
+                    </div>
+                    {previewBusy && (
+                      <div className="text-[12.5px] text-ink-soft">Reading columns…</div>
+                    )}
+                    {previewInfo && (
+                      <div className="text-[12px] text-ink-soft">
+                        {(previewInfo.row_count || 0).toLocaleString()} rows · {(previewInfo.columns || []).length} columns
+                      </div>
+                    )}
+                    {levelMapping.map((m, idx) => (
+                      <div key={idx} className="grid grid-cols-1 gap-1.5 sm:grid-cols-4">
+                        <input
+                          className={inputClass}
+                          value={m.label}
+                          placeholder="Level label"
+                          onChange={(e) => {
+                            const next = [...levelMapping]
+                            next[idx] = { ...next[idx], label: e.target.value }
+                            setLevelMapping(next)
+                          }}
+                        />
+                        <select
+                          className={inputClass}
+                          value={m.code_column}
+                          onChange={(e) => {
+                            const next = [...levelMapping]
+                            next[idx] = { ...next[idx], code_column: e.target.value }
+                            setLevelMapping(next)
+                          }}
+                        >
+                          <option value="">Code column</option>
+                          {(previewInfo?.columns || []).map((c) => (
+                            <option key={c} value={c}>{c}</option>
+                          ))}
+                        </select>
+                        <select
+                          className={inputClass}
+                          value={m.title_column}
+                          onChange={(e) => {
+                            const next = [...levelMapping]
+                            next[idx] = { ...next[idx], title_column: e.target.value }
+                            setLevelMapping(next)
+                          }}
+                        >
+                          <option value="">Title column</option>
+                          {(previewInfo?.columns || []).map((c) => (
+                            <option key={c} value={c}>{c}</option>
+                          ))}
+                        </select>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] text-ink-soft">
+                            {idx === levelMapping.length - 1 ? 'Leaf' : `Depth ${idx}`}
+                          </span>
+                          <button
+                            type="button"
+                            className="text-[12px] font-semibold text-coral"
+                            onClick={() => setLevelMapping(levelMapping.filter((_, i) => i !== idx))}
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                    <button
+                      type="button"
+                      className="self-start text-[12.5px] font-semibold text-teal"
+                      onClick={() => setLevelMapping([...levelMapping, { label: '', code_column: '', title_column: '' }])}
+                    >
+                      + Add level
+                    </button>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center gap-3">
                   <Button disabled={!pendingDirty || standardsBusy} onClick={saveClassificationStandard}>
                     {standardsBusy ? 'Saving…' : 'Save configuration'}

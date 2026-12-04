@@ -49,3 +49,6 @@ def test_standards_route_keeps_nco_list_and_adds_reference(monkeypatch):
     out = asyncio.run(routes.get_classification_standards(user_email="u@example.com"))
     assert out["standards"] == nco  # NCO list untouched (Classify relies on is_selected here)
     assert [s["kind"] for s in out["reference_standards"]] == ["lgd"]
+    assert "flags" in out
+    assert "classification_aliases" in out["flags"]
+    assert "generic_taxonomy" in out["flags"]

@@ -168,7 +168,8 @@ export default function Classify({
     const mode = data.retrieval_mode === 'semantic' ? 'semantic' : 'keyword-only'
     setNcoRetrievalMode(mode)
     setNcoMatchesByCol((prev) => ({ ...prev, [occName]: matches }))
-    if (!isOccupationColumn(occName)) return
+    // Apply grid fills for occupation columns, or any column when matching a generic taxonomy.
+    if (!isOccupationColumn(occName) && data?.profile !== 'generic') return
     const rows = columnCodes[occName] || []
     const isAggregateValue = (v) => {
       const s = String(v || '').trim().toLowerCase().replace(/\s+/g, ' ')
@@ -245,6 +246,13 @@ export default function Classify({
   const [publishConfirm, setPublishConfirm] = useState(null)
   const [harmoniseConfirm, setHarmoniseConfirm] = useState(null)
   const [highlightIncomplete, setHighlightIncomplete] = useState(false)
+  // From GET /classification-standards → flags (Phase 0: aliases on while generic flag off).
+  const [classificationAliasesEnabled, setClassificationAliasesEnabled] = useState(true)
+  const [genericTaxonomyEnabled, setGenericTaxonomyEnabled] = useState(false)
+  const [selectedStandard, setSelectedStandard] = useState(null)
+  // Per-column suggestion source + confirmed provenance (Phase 5 dimensions).
+  const [columnProvenance, setColumnProvenance] = useState({})
+  const [clearedColumnUndo, setClearedColumnUndo] = useState(null)
 
   useEffect(() => {
     let cancelled = false
@@ -252,11 +260,17 @@ export default function Classify({
       .then(async (res) => {
         const data = await res.json().catch(() => ({}))
         if (!res.ok) throw new Error(data.detail || 'Failed to load standards')
-        return Array.isArray(data.standards) ? data.standards : []
+        return data
       })
-      .then((standards) => {
+      .then((data) => {
         if (cancelled) return
+        const standards = Array.isArray(data.standards) ? data.standards : []
         setNcoStandardReady(standards.some((s) => s.is_selected))
+        const selected = standards.find((s) => s.is_selected) || null
+        setSelectedStandard(selected)
+        const aliasesOn = data?.flags?.classification_aliases
+        setClassificationAliasesEnabled(aliasesOn !== false)
+        setGenericTaxonomyEnabled(Boolean(data?.flags?.generic_taxonomy))
       })
       .catch(() => {
         if (!cancelled) setNcoStandardReady(false)
@@ -529,8 +543,9 @@ export default function Classify({
       return
     }
     setSaving(true)
-    Promise.all(jobs.map(({ ownerId, names, codes }) =>
-      fetch(`/api/catalogue/metadata-groups/${ownerId}/classifications`, withAuthHeaders({
+    Promise.all(jobs.map(({ ownerId, names, codes }) => {
+      const prov = columnProvenance[names[0]] || columnProvenance[markSavedName] || {}
+      return fetch(`/api/catalogue/metadata-groups/${ownerId}/classifications`, withAuthHeaders({
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -538,6 +553,7 @@ export default function Classify({
           column_names: names,
           codes,
           expand_aliases: false,
+          ...prov,
         }),
       })).then(async (res) => {
         if (!res.ok) {
@@ -545,7 +561,7 @@ export default function Classify({
           throw new Error(typeof err.detail === 'string' ? err.detail : 'Could not save')
         }
       })
-    ))
+    }))
       .then(() => {
         if (markSavedName && defaultCodes.length) {
           setSavedCodes((prev) => ({ ...prev, [markSavedName]: defaultCodes }))
@@ -648,26 +664,31 @@ export default function Classify({
       rows,
       { markSavedName: entry.sourceName },
     )
-    // Learn aliases only from explicit Verify — never from ordinary Save / auto-fill.
+    // Learn aliases only from explicit Verify when backend flags allow it.
+    // Never for llm / nco_pipeline rows — steward_verified required server-side.
     if (
       learnAliases
+      && classificationAliasesEnabled
       && (isOccupationColumn(entry.sourceName) || isOccupationColumn(entry.name))
     ) {
       const matches = ncoMatchesByCol[entry.sourceName] || {}
       const aliases = (rows || []).map((row) => {
         const m = matches[row.value]
         const level = m?.level || 'division'
+        const matchSource = String(m?.source || '').trim().toLowerCase()
+        if (matchSource === 'llm' || matchSource === 'nco_pipeline') return null
         return {
           value: row.value,
           code: String(row.code || '').trim(),
           title: String(row.definition || m?.title || '').trim() || null,
           level,
           ambiguous: Boolean(m?.ambiguous),
+          steward_verified: true,
+          match_source: matchSource || 'steward',
         }
-      }).filter((a) => {
+      }).filter(Boolean).filter((a) => {
         if (!a.value || !a.code) return false
         if (a.ambiguous) return false
-        // Only persist real NCO digit codes — never identity label→label maps.
         if (!/^\d{1,4}(?:\.\d+)*$/.test(a.code)) return false
         if (a.code.toLowerCase() === String(a.value).trim().toLowerCase()) return false
         return true
@@ -680,6 +701,8 @@ export default function Classify({
         }))
           .then(async (res) => {
             const data = await res.json().catch(() => ({}))
+            if (res.status === 409 || data.aliases_disabled) return
+            if (!res.ok) return
             if (Array.isArray(data.conflicts) && data.conflicts.length) {
               console.warn('NCO alias conflicts (existing mappings kept):', data.conflicts)
             }
@@ -1207,10 +1230,15 @@ export default function Classify({
       setNcoProgress(null)
       setNcoWaitingMessage('')
       ncoBudgetRef.current = { startedAt: Date.now(), maxWaitSec: 600, claimed: false }
+      const body = { values }
+      if (selectedStandard?.id != null) {
+        body.standard_id = selectedStandard.id
+        body.standard_version = selectedStandard.current_version || 1
+      }
       fetch('/api/catalogue/match-nco', withAuthHeaders(withLlmKeyHeaders({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ values }),
+        body: JSON.stringify(body),
       })))
         .then(async (res) => {
           if (!res.ok) {
@@ -1287,7 +1315,10 @@ export default function Classify({
 
   // Re-attach in-flight job from sessionStorage (refresh / remount). Never DELETE on unmount.
   useEffect(() => {
-    if (!selectedCol || !isOccupationColumn(selectedCol)) return undefined
+    const allowGeneric = Boolean(
+      genericTaxonomyEnabled && selectedStandard?.taxonomy_spec?.profile === 'generic',
+    )
+    if (!selectedCol || (!isOccupationColumn(selectedCol) && !allowGeneric)) return undefined
     let raw = null
     try { raw = sessionStorage.getItem(ncoSessionKey(selectedCol)) } catch { return undefined }
     if (!raw) return undefined
@@ -1358,7 +1389,12 @@ export default function Classify({
     if (!entries.length) return
 
     const applied = new Map()
+    const logEntries = []
     for (const [value, candidate] of entries) {
+      if (candidate?.none_of_these) {
+        applied.set(value, { code: '-', title: 'None of these / not classifiable', level: null })
+        continue
+      }
       const code = String(candidate.code || '').trim()
       if (!code || !/^\d{1,4}(?:\.\d+)*$/.test(code)) continue
       const title = candidate.title != null && candidate.title !== ''
@@ -1377,9 +1413,44 @@ export default function Classify({
         group_title: candidate.group_title ?? null,
         family_code: candidate.family_code ?? null,
         family_title: candidate.family_title ?? null,
+        score: candidate.score,
+        rank: candidate.rank,
+      })
+      logEntries.push({
+        column_name: targetCol,
+        source_value: value,
+        standard_id: selectedStandard?.id ?? null,
+        standard_version: selectedStandard?.current_version ?? 1,
+        chosen_code: code,
+        chosen_level: level,
+        chosen_title: title,
+        rank: candidate.rank ?? null,
+        score: candidate.score ?? null,
       })
     }
     if (!applied.size) return
+
+    // Snapshot provenance onto the column at Confirm (Phase 3/5).
+    if (selectedStandard?.id) {
+      setColumnProvenance((prev) => ({
+        ...prev,
+        [targetCol]: {
+          confirmedClassificationStandardId: selectedStandard.id,
+          confirmedClassificationStandardVersion: selectedStandard.current_version || 1,
+          confirmedHeaderCode: selectedStandard.header_code || 'NCO 2015 codes',
+          confirmedHeaderDefinition: selectedStandard.header_definition || 'NCO definition',
+          suggestionSourceStandardId: selectedStandard.id,
+          columnId: prev[targetCol]?.columnId || `${targetCol}:0`,
+        },
+      }))
+    }
+    if (logEntries.length) {
+      fetch('/api/catalogue/confirmation-log', withAuthHeaders({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entries: logEntries }),
+      })).catch(() => {})
+    }
 
     setColumnCodes((prev) => {
       const rows = prev[targetCol] || []
@@ -1428,6 +1499,58 @@ export default function Classify({
       return { ...prev, [targetCol]: colMatches }
     })
     setNcoPanelOpen(false)
+  }
+
+  const confirmAllExactMatches = () => {
+    const targetCol = selectedCol
+    if (!targetCol) return
+    const matches = ncoMatchesByCol[targetCol] || {}
+    const picks = {}
+    Object.entries(matches).forEach(([value, m]) => {
+      if (!m || m.chosen) return
+      if (m.status === 'exact_match' && m.code) {
+        picks[value] = { ...m, rank: 1 }
+      }
+    })
+    if (Object.keys(picks).length) confirmNcoPicks(picks)
+  }
+
+  const clearColumnClassification = (colName) => {
+    const name = colName || selectedCol
+    if (!name) return
+    const rows = columnCodes[name] || []
+    setClearedColumnUndo({
+      name,
+      rows: rows.map((r) => ({ ...r })),
+      provenance: columnProvenance[name] || null,
+    })
+    setColumnCodes((prev) => ({
+      ...prev,
+      [name]: (prev[name] || []).map((r) => ({ ...r, code: '', definition: '' })),
+    }))
+    setColumnProvenance((prev) => {
+      const next = { ...prev }
+      if (next[name]) {
+        const kept = {}
+        if (next[name].suggestionSourceStandardId != null) {
+          kept.suggestionSourceStandardId = next[name].suggestionSourceStandardId
+        }
+        if (next[name].columnId) kept.columnId = next[name].columnId
+        if (Object.keys(kept).length) next[name] = kept
+        else delete next[name]
+      }
+      return next
+    })
+  }
+
+  const undoClearColumnClassification = () => {
+    if (!clearedColumnUndo) return
+    const { name, rows, provenance } = clearedColumnUndo
+    setColumnCodes((prev) => ({ ...prev, [name]: rows }))
+    if (provenance) {
+      setColumnProvenance((prev) => ({ ...prev, [name]: provenance }))
+    }
+    setClearedColumnUndo(null)
   }
 
   const closeNcoPreview = () => {
@@ -1781,12 +1904,43 @@ export default function Classify({
               onSuggestLgd={suggestLgdCodes}
               onPickLgdCandidate={pickLgdCandidate}
               onConfirmNcoPicks={confirmNcoPicks}
+              onConfirmAllExact={confirmAllExactMatches}
               onNcoPreviewClose={closeNcoPreview}
               onCodeFieldChange={setCodeField}
               onSave={saveColumnCodes}
               highlightIncomplete={highlightIncomplete}
               ncoNeedsStandard={ncoNeedsStandard}
               onGoNcoSettings={goClassificationSettings}
+              confirmOnly={genericTaxonomyEnabled}
+              allowCodeSuggest={Boolean(
+                genericTaxonomyEnabled
+                && selectedStandard
+                && selectedStandard.taxonomy_spec?.profile === 'generic',
+              )}
+              suggestButtonLabel={
+                selectedStandard?.taxonomy_spec?.profile === 'generic'
+                  ? 'Suggest codes'
+                  : null
+              }
+              sourceLabel={
+                columnProvenance[activeColumn.name]?.suggestionSourceStandardId
+                  ? (selectedStandard?.name || 'standard')
+                  : (selectedStandard?.name || 'none')
+              }
+              classificationLabel={(() => {
+                const rows = activeCodes || []
+                const filled = rows.filter((r) => String(r.code || '').trim() && r.code !== '-').length
+                const stdName = columnProvenance[activeColumn.name]?.confirmedClassificationStandardId
+                  ? (selectedStandard?.name || 'standard')
+                  : null
+                if (!filled) return ncoMatches ? 'suggestions pending' : 'none'
+                return stdName
+                  ? `confirmed ${filled} of ${rows.length} under ${stdName}`
+                  : `confirmed ${filled} of ${rows.length}`
+              })()}
+              onClearClassification={() => clearColumnClassification(activeColumn.name)}
+              onUndoClear={undoClearColumnClassification}
+              canUndoClear={Boolean(clearedColumnUndo && clearedColumnUndo.name === activeColumn.name)}
             />
           )}
         </div>

@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Text, UniqueConstraint, func
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -37,6 +38,15 @@ class ClassificationStandard(Base):
     uploaded_by: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
+    )
+    # Phase 2 — headers + immutable version metadata
+    header_code: Mapped[str | None] = mapped_column(Text)
+    header_definition: Mapped[str | None] = mapped_column(Text)
+    taxonomy_spec: Mapped[dict | None] = mapped_column(JSONB)
+    current_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    content_hash: Mapped[str | None] = mapped_column(Text)
+    assignment: Mapped[str] = mapped_column(
+        Text, nullable=False, default="steward_confirm_only"
     )
 
 

@@ -96,14 +96,23 @@ export default function NcoSuggestPanel({
   onFillAiFallback,
   fillAiLoading = false,
   onConfirmPicks,
+  onConfirmAllExact,
   onStopWaiting,
   showStopWaiting = false,
+  confirmOnly = false,
 }) {
   const [pendingByValue, setPendingByValue] = useState({})
 
   const matchesKey = useMemo(() => {
     if (!ncoMatches) return ''
     return Object.keys(ncoMatches).sort().join('\0')
+  }, [ncoMatches])
+
+  const exactMatchCount = useMemo(() => {
+    if (!ncoMatches) return 0
+    return Object.values(ncoMatches).filter(
+      (m) => m && m.status === 'exact_match' && m.code && !m.chosen,
+    ).length
   }, [ncoMatches])
 
   useEffect(() => {
@@ -126,6 +135,20 @@ export default function NcoSuggestPanel({
   const handleConfirm = () => {
     // Parent closes the modal (and clears ncoPanelOpen) before applying picks.
     onConfirmPicks?.(pendingByValue)
+  }
+
+  const handleConfirmAllExact = () => {
+    if (onConfirmAllExact) {
+      onConfirmAllExact()
+      return
+    }
+    const picks = {}
+    Object.entries(ncoMatches || {}).forEach(([value, m]) => {
+      if (m && m.status === 'exact_match' && m.code && !m.chosen) {
+        picks[value] = { ...m, rank: 1 }
+      }
+    })
+    if (Object.keys(picks).length) onConfirmPicks?.(picks)
   }
 
   const stageCopy = (() => {
@@ -310,7 +333,13 @@ export default function NcoSuggestPanel({
                                   {m && (
                                     <div className="mt-0.5 text-[11.5px] leading-snug text-ink-soft">
                                       {m.confidence} confidence
-                                      {resolved ? ' · confirmed' : (m.auto_fill ? ' · auto-filled' : ' · review before using')}
+                                      {resolved
+                                        ? ' · confirmed'
+                                        : (confirmOnly || m.confidence_label === 'strong match'
+                                          ? (m.status === 'exact_match' || m.confidence === 'high'
+                                            ? ' · strong match'
+                                            : ' · review before using')
+                                          : (m.auto_fill ? ' · auto-filled' : ' · review before using'))}
                                     </div>
                                   )}
                                 </>
@@ -426,6 +455,15 @@ export default function NcoSuggestPanel({
                 : 'Select options above, then Confirm'}
             </span>
             <div className="flex items-center gap-2">
+              {exactMatchCount > 0 && (
+                <button
+                  type="button"
+                  className="h-9 rounded-md border border-line bg-white px-4 text-[13px] font-semibold text-ink-soft transition-colors hover:border-teal/40 hover:text-teal"
+                  onClick={handleConfirmAllExact}
+                >
+                  Confirm all exact ({exactMatchCount})
+                </button>
+              )}
               <button
                 type="button"
                 className="h-9 rounded-md border border-line bg-white px-4 text-[13px] font-semibold text-ink-soft transition-colors hover:border-teal/40 hover:text-teal"

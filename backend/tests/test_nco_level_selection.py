@@ -196,6 +196,10 @@ def test_alias_conflict_does_not_overwrite():
                 norm = params[0]
                 row = store.get(norm)
                 self._last = [row] if row else []
+            elif "nco_steward_alias_counter" in sql_l:
+                # Counter bump after steward save (no alias row params).
+                self.rowcount = 1
+                self._last = None
             elif sql_l.startswith("insert"):
                 norm, level, code, title, source, version = params
                 store[norm] = {
@@ -235,7 +239,7 @@ def test_alias_conflict_does_not_overwrite():
     conn = FakeConn()
     first = aliases_mod.upsert_nco_aliases(
         conn,
-        [{"value": "Widget Maker", "code": "1", "level": "division", "title": "Managers"}],
+        [{"value": "Widget Maker", "code": "1", "level": "division", "title": "Managers", "steward_verified": True}],
         source="steward",
     )
     assert first["saved"] == 1
@@ -243,16 +247,24 @@ def test_alias_conflict_does_not_overwrite():
 
     second = aliases_mod.upsert_nco_aliases(
         conn,
-        [{"value": "Widget Maker", "code": "2", "level": "division", "title": "Professionals"}],
+        [{"value": "Widget Maker", "code": "2", "level": "division", "title": "Professionals", "steward_verified": True}],
         source="steward",
     )
     assert second["saved"] == 0
     assert len(second["conflicts"]) == 1
     assert store["widget maker"]["code"] == "1"
 
+    poisoned = aliases_mod.upsert_nco_aliases(
+        conn,
+        [{"value": "Auto Filled", "code": "5", "level": "division", "match_source": "nco_pipeline"}],
+        source="steward",
+    )
+    assert poisoned["saved"] == 0
+    assert poisoned["rejected_unverified"]
+
     ambiguous = aliases_mod.upsert_nco_aliases(
         conn,
-        [{"value": "SERVICE WORKERS", "code": "51", "level": "subdivision", "title": "Personal Service Workers"}],
+        [{"value": "SERVICE WORKERS", "code": "51", "level": "subdivision", "title": "Personal Service Workers", "steward_verified": True}],
         source="steward",
     )
     assert ambiguous["saved"] == 0
