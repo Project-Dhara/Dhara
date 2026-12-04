@@ -2,10 +2,9 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { ArrowLeft, ArrowRight, Check, Download, Loader2, Search, Sparkles, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Download, Loader2, Search, Sparkles, X } from 'lucide-react'
 import { withAuthHeaders } from '../../lib/auth'
 import { withLlmKeyHeaders } from '../../lib/llmKey'
-import Badge from '../ui/Badge'
 import Button from '../ui/Button'
 import ErrorBanner from '../ui/ErrorBanner'
 import KydsSummaryCard from '../KydsSummaryCard'
@@ -882,9 +881,9 @@ export default function PdfReview({ jobId, filename, onDone }) {
       .filter((id) => (filterCounts[id] ?? 0) > 0)
       .map((id) => ({
         id,
-        label: id === 'needs_review' ? 'Review needed' : 'No review needed',
+        label: id === 'needs_review' ? 'Review needed' : 'No issues found',
       })),
-    ...(filterCounts.reviewed > 0 ? [{ id: 'reviewed', label: 'Reviewed' }] : []),
+    ...(filterCounts.reviewed > 0 ? [{ id: 'reviewed', label: 'No issues found' }] : []),
     // DEV-ONLY: isolate tables that went through the LLM classification
     // step vs. the deterministic auto-accepted path, for QA'ing AI output.
     // Never shown in a production build.
@@ -992,7 +991,6 @@ export default function PdfReview({ jobId, filename, onDone }) {
       <div className="text-[12.5px] text-ink-soft">
         Showing {pageStart + 1}–{pageEnd} of {filteredCount}
         {activeFilter !== 'all' || searchQuery ? ' (filtered)' : ''}
-        {' · '}{TABLES_PER_PAGE} per page
       </div>
       <div className="flex items-center gap-2">
         <button
@@ -1209,8 +1207,7 @@ export default function PdfReview({ jobId, filename, onDone }) {
               </div>
             ) : (
               <p className="m-0 px-0.5 text-[11.5px] leading-snug text-ink-soft">
-                Tip: jump to a page with <span className="font-medium text-ink">15</span>, <span className="font-medium text-ink">p15</span>, or <span className="font-medium text-ink">page 15</span>
-                {' '}· or use <span className="font-medium text-ink">Search with AI</span> for natural language
+                Type a page number to jump to it, for example 15. Or search in plain words.
               </p>
             )}
           </div>
@@ -1229,6 +1226,9 @@ export default function PdfReview({ jobId, filename, onDone }) {
                   type="button"
                   role="tab"
                   aria-selected={active}
+                  title={id === 'no_review' || id === 'reviewed'
+                    ? 'Automated checks can miss things, so we recommend a quick review before you publish'
+                    : undefined}
                   className={chipClass(active, { review: isReviewChip })}
                   onClick={() => {
                     setStatusFilter(id)
@@ -1556,19 +1556,10 @@ export default function PdfReview({ jobId, filename, onDone }) {
                         <span className="h-7 w-7 flex-none" aria-hidden />
                       )}
                       <div className="flex h-7 w-[9.25rem] flex-none items-center justify-end">
-                        {reviewed ? (
-                          <Badge tone="ok">
-                            <span className="inline-flex items-center gap-1">
-                              <Check className="h-3 w-3" strokeWidth={2.5} aria-hidden />
-                              Reviewed
-                            </span>
-                          </Badge>
-                        ) : (
-                          <ReviewBadge
-                            needed={needsReviewBadge}
-                            reason={primaryReason}
-                          />
-                        )}
+                        <ReviewBadge
+                          needed={reviewed ? false : needsReviewBadge}
+                          reason={primaryReason}
+                        />
                       </div>
                     </div>
                   </div>

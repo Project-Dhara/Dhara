@@ -330,9 +330,9 @@ export function UploadChoice({
               className={`${dropZoneClass(metadataDragging)} ${pdfUploading ? 'pointer-events-none opacity-60' : ''}`}
             >
               <Plus className="h-5 w-5 text-ink-soft" strokeWidth={2} aria-hidden />
-              <div className="text-[15px] font-semibold tracking-tight text-ink">Upload metadata tag files</div>
+              <div className="text-[15px] font-semibold tracking-tight text-ink">Upload your metadata file</div>
               <div className="max-w-[280px] text-[13px] leading-snug text-ink-soft">
-                Optional XLSX metadata workbooks — matched against your dataset tables during grouping.
+              Optional. If you already have a metadata file in Excel, add it here. Skip this step if you don't.
               </div>
               {metadataFiles.length > 0 && (
                 <div className="w-full max-w-[280px]">
